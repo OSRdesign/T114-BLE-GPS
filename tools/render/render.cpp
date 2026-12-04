@@ -25,13 +25,13 @@ SPIClass SPI1;
 uint32_t millis() { return g_ms; }
 void delay(uint32_t) {}
 void pinMode(uint8_t, uint8_t) {}
+void analogWrite(uint8_t, int) {}
 void digitalWrite(uint8_t, uint8_t) {}
 int digitalRead(uint8_t p) { return (p == PIN_BUTTON1 && g_btn) ? LOW : HIGH; }
 int FakeUart::available() { return (int)(g_uart.size() - g_uartPos); }
 int FakeUart::read() { return (unsigned char)g_uart[g_uartPos++]; }
 
 Settings g_settings;
-const uint32_t kTimeoutMs[4] = {10000, 30000, 60000, 0};
 void settingsSave() {}
 void settingsLoad() {}
 
@@ -161,11 +161,12 @@ int main(int argc, char **argv)
     const char *dir = argc > 1 ? argv[1] : ".";
     bat._v = 3.92f;
     bat._pct = 78;
-    gnss.openUart(false); // as Gnss::begin() would: sets the RX pin shown on the links page
+    gnss.openUart(false, 9600); // as Gnss::begin() would: sets the RX pin shown on the links page
     drive();
     g_ms += 2000;
+    g_settings.tzIdx = 15; // UTC+1
 
-    static const char *pages[] = {"position", "speed", "gnss", "trip", "links", "ble-nmea", "settings"};
+    static const char *pages[] = {"position", "speed", "gnss", "time", "trip", "links", "ble-nmea", "settings"};
     const int rotations[2] = {1, 0}; // landscape, portrait
     const char *rotName[2] = {"land", "port"};
     for (int r = 0; r < 2; r++) {
@@ -173,42 +174,66 @@ int main(int argc, char **argv)
         ui = Ui();
         ui.begin();
         update();
-        for (int p = 0; p < 7; p++) {
+        for (int p = 0; p < 8; p++) {
             char name[64];
             snprintf(name, sizeof name, "%s_%02d_%s", rotName[r], p, pages[p]);
             shot(dir, name);
             press(false);
         }
         if (r == 0) {
-            // LNS variant of the BLE page (landscape only)
-            press(false); press(false); press(false); press(false); press(false); // back to page 5
+            // coordinate formats on the position page (landscape)
+            for (int f = 0; f < CF_COUNT; f++) {
+                g_settings.coordFmt = f;
+                char name[64];
+                snprintf(name, sizeof name, "coord_%d", f);
+                shot(dir, name);
+            }
+            g_settings.coordFmt = CF_DD;
+            // night palette, speed alarm and low battery banners on the position page
+            g_settings.night = true;
+            shot(dir, "alert_night");
+            g_settings.night = false;
+            g_ms = (g_ms / 1000 + 1) * 1000; // flashing banners: land on the lit half second
+            g_settings.speedIdx = 1;         // 30 km/h limit, the car does 38
+            shot(dir, "alert_speed");
+            g_settings.speedIdx = 0;
+            g_ms = (g_ms / 1000 + 1) * 1000;
+            bat._pct = 10; bat._v = 3.55f;
+            shot(dir, "alert_lowbat");
+            bat._pct = 78; bat._v = 3.92f;
+            // LNS variant of the BLE page
+            for (int i = 0; i < 6; i++) press(false); // page 0 -> 6
             links._mode = BLE_LNS;
-            shot(dir, "land_05_ble-lns");
+            shot(dir, "land_06_ble-lns");
             links._mode = BLE_NUS;
         }
     }
 
-    // settings carousel (landscape and portrait)
+    // settings carousel (landscape and portrait), with a few non-default values
     for (int r = 0; r < 2; r++) {
         g_settings.rotation = rotations[r];
         g_settings.timeoutIdx = 1;
         g_settings.fixLed = true;
+        g_settings.coordFmt = CF_UTM;
+        g_settings.speedIdx = 2;
+        g_settings.rateIdx = 1;
         ui = Ui();
         ui.begin();
         update();
-        for (int i = 0; i < 6; i++) press(false); // to the Settings page
+        for (int i = 0; i < 7; i++) press(false); // to the Settings page
         press(true);                              // open the carousel
-        for (int s = 0; s < 5; s++) {
+        for (int s = 0; s < 13; s++) {
             char name[64];
             snprintf(name, sizeof name, "set_%s_%d", rotName[r], s);
             shot(dir, name);
-            if (s < 3 || s == 3) {
+            if (s != 12) {
+                bool confirm = s == 9 || s == 11;
                 press(true); // edit
+                if (confirm) press(false); // NO -> YES
                 snprintf(name, sizeof name, "set_%s_%d_edit", rotName[r], s);
-                if (s == 3) { press(false); } // NO -> YES
                 shot(dir, name);
-                if (s == 3) press(false);     // YES -> NO, so the long press only cancels
-                press(true);                  // save / back
+                if (confirm) press(false); // YES -> NO, so the long press only cancels
+                press(true);               // save / back
             }
             press(false); // next screen
         }

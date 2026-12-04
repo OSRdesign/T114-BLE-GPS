@@ -5,23 +5,35 @@
 using namespace Adafruit_LittleFS_Namespace;
 
 Settings g_settings;
-const uint32_t kTimeoutMs[4] = {10000, 30000, 60000, 0};
 
 static const char *FILE_NAME = "/settings";
-static const uint8_t MAGIC = 0xA5;
+static const uint8_t MAGIC_V1 = 0xA5; // rotation, timeout, fixLed
+static const uint8_t MAGIC_V2 = 0xA6; // + brightness, night, coordinates, time zone, speed alarm, GPS rate, low battery
 
 void settingsLoad()
 {
     InternalFS.begin();
     File f(InternalFS);
     if (!f.open(FILE_NAME, FILE_O_READ)) return;
-    uint8_t b[4] = {0, 0, 0, 0};
-    if (f.read(b, 4) == 4 && b[0] == MAGIC && b[1] < 4 && b[2] < 4 && b[3] < 2) {
-        g_settings.rotation = b[1];
-        g_settings.timeoutIdx = b[2];
-        g_settings.fixLed = b[3] != 0;
-    }
+    uint8_t b[11] = {0};
+    int n = f.read(b, sizeof b);
     f.close();
+    Settings &s = g_settings;
+    if (n >= 4 && (b[0] == MAGIC_V1 || b[0] == MAGIC_V2) && b[1] < 4 && b[2] < 4 && b[3] < 2) {
+        s.rotation = b[1];
+        s.timeoutIdx = b[2];
+        s.fixLed = b[3] != 0;
+    }
+    if (n >= 11 && b[0] == MAGIC_V2 && b[4] < 4 && b[5] < 2 && b[6] < CF_COUNT && b[7] < kTzCount && b[8] < kSpeedLimitCount &&
+        b[9] < 3 && b[10] < 2) {
+        s.brightIdx = b[4];
+        s.night = b[5] != 0;
+        s.coordFmt = b[6];
+        s.tzIdx = b[7];
+        s.speedIdx = b[8];
+        s.rateIdx = b[9];
+        s.lowBatOff = b[10] != 0;
+    }
 }
 
 void settingsSave()
@@ -29,7 +41,9 @@ void settingsSave()
     InternalFS.remove(FILE_NAME);
     File f(InternalFS);
     if (!f.open(FILE_NAME, FILE_O_WRITE)) return;
-    uint8_t b[4] = {MAGIC, g_settings.rotation, g_settings.timeoutIdx, (uint8_t)(g_settings.fixLed ? 1 : 0)};
-    f.write(b, 4);
+    const Settings &s = g_settings;
+    uint8_t b[11] = {MAGIC_V2, s.rotation, s.timeoutIdx, (uint8_t)s.fixLed, s.brightIdx, (uint8_t)s.night, s.coordFmt,
+                     s.tzIdx, s.speedIdx, s.rateIdx, (uint8_t)s.lowBatOff};
+    f.write(b, sizeof b);
     f.close();
 }

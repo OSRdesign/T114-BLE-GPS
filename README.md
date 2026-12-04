@@ -2,7 +2,7 @@
 
 Firmware for the Heltec Mesh Node T114 (nRF52840, L76K GPS, ST7789 135x240 TFT).
 
-- **Handheld:** position, speed/heading compass, GNSS status, trip computer, links/system, BLE mode, settings.
+- **Handheld:** position (six coordinate formats), speed/heading compass, GNSS status, time and sun, trip computer, links/system, BLE mode, settings.
 - **Beacon:** every valid NMEA sentence from the GPS (RMC, GGA, GSA, GSV, VTG; checksum verified) is
   sent unchanged over **USB serial** and **BLE Nordic UART** (device name `T114-GPS`).
 - Output only: anything a host sends is discarded. No reset on DTR, no baud-rate dependence (USB CDC).
@@ -13,20 +13,26 @@ Rendered from the real UI code (`tools/render`, no mock-up), with invented GPS d
 ![Main pages, landscape](docs/renders/pages-landscape.png)
 ![Main pages, portrait](docs/renders/pages-portrait.png)
 
+Coordinate formats, night mode and the flashing alert banners:
+
+![Coordinate formats](docs/renders/coordinates.png)
+![Night mode and alerts](docs/renders/alerts.png)
+
 Settings carousel (hold to edit, press to change, hold to save):
 
 ![Settings, landscape](docs/renders/settings-landscape.png)
 ![Settings, portrait](docs/renders/settings-portrait.png)
 
 Regenerate with `python tools/render/build.py` (needs `zig`, Pillow, and one `pio run` first).
+Unit tests for the coordinate, time and sun code: `python tools/test/run_tests.py`.
 
 ## Button (the only user button)
-Main carousel (7 pages: position, speed, GNSS, trip, links, BLE mode, settings):
+Main carousel (8 pages: position, speed, GNSS, time and sun, trip, links, BLE mode, settings):
 
 | Action | Result |
 |---|---|
 | short press | next page (wakes the screen) |
-| hold, speed page | cycle km/h, mph, kn (also changes altitude and trip units) |
+| hold, speed page | cycle km/h, mph, kn (also changes altitude, trip and speed alarm units) |
 | hold, trip page | reset the trip |
 | hold, BLE mode page | switch BLE mode (NMEA / LNS), reboots, remembered |
 | hold, settings page | open the settings carousel |
@@ -39,9 +45,20 @@ The last screen, Back, leaves the settings on hold.
 | Setting | Values |
 |---|---|
 | Orientation | 0, 90, 180, 270 degrees (portrait and landscape layouts) |
+| Brightness | 25, 50, 75, 100 % (PWM on the backlight) |
+| Night mode | red palette, keeps night vision |
 | Screen off | 10 s, 30 s, 60 s, never (default 30 s; streaming continues with the screen off) |
 | Fix LED | on / off (green LED blinks every 2 s while there is a fix) |
+| Coordinates | DD, DDM, DMS, UTM, MGRS, Maidenhead (position page) |
+| Time zone | UTC-12 to UTC+14 including the half and quarter hour zones; set by hand, no daylight saving switch |
+| Speed alarm | off, 30, 50, 70, 90, 110, 130 km/h: a flashing banner while over the limit |
+| GPS rate | 1, 5, 10 Hz (applied on save). Above 1 Hz the receiver is moved to 115200 baud and only GGA and RMC are sent every fix, GSA, GSV and VTG once a second. |
+| GPS reset | cold start: forget almanac and position (short toggles NO / YES, hold confirms) |
+| Low battery | warning banner at 15 %; "auto off" also powers the board off after a minute at about 2 % (not while USB powers it) |
 | Power off | short toggles NO / YES, hold confirms. Everything is switched off (GPS, screen, BLE), the board goes into nRF52 System OFF (under 1 uA). Press **RST once** to boot it again (a double press enters the bootloader). The user button cannot wake it: it is also the bootloader's DFU button, so waking from it would enter OTA mode. |
+
+The time page shows local time (UTC plus the time zone), the date, sunrise, sunset and the length of the day for the
+current or last known position (NOAA-style equations, good to a few minutes).
 
 Settings are stored in flash when an edit is saved.
 

@@ -50,6 +50,7 @@ void delay(uint32_t ms);
 void pinMode(uint8_t, uint8_t);
 void digitalWrite(uint8_t, uint8_t);
 int digitalRead(uint8_t);
+void analogWrite(uint8_t, int);
 inline void NVIC_SystemReset() {}
 
 struct FakeUart {

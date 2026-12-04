@@ -13,16 +13,24 @@ static Adafruit_ST7789 tft(&SPI1, PIN_TFT_CS, PIN_TFT_DC, PIN_TFT_RST);
 static GFXcanvas16 *cv = nullptr; // logical size follows the rotation (240x135 or 135x240)
 
 #define RGB(r, g, b) (uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3))
-static const uint16_t C_BG = 0x0000;
-static const uint16_t C_FG = RGB(235, 235, 235);
-static const uint16_t C_DIM = RGB(120, 125, 135);
-static const uint16_t C_ACC = RGB(80, 200, 255);
-static const uint16_t C_OK = RGB(70, 220, 110);
-static const uint16_t C_WARN = RGB(255, 190, 40);
-static const uint16_t C_BAD = RGB(255, 80, 70);
+static uint16_t C_BG = 0x0000;
+static uint16_t C_FG, C_DIM, C_ACC, C_OK, C_WARN, C_BAD, C_BAR;
 
-enum { P_POS, P_SPEED, P_GNSS, P_TRIP, P_LINKS, P_BLE, P_SET, PAGES };
-static const uint8_t SET_ITEMS = 5; // orientation, screen off, fix LED, power off, back
+// Day palette, or the red night palette (keeps night vision; status colours become shades of red).
+static void applyPalette(bool night)
+{
+    if (!night) {
+        C_FG = RGB(235, 235, 235); C_DIM = RGB(120, 125, 135); C_ACC = RGB(80, 200, 255);
+        C_OK = RGB(70, 220, 110); C_WARN = RGB(255, 190, 40); C_BAD = RGB(255, 80, 70); C_BAR = RGB(20, 24, 32);
+    } else {
+        C_FG = RGB(255, 70, 50); C_DIM = RGB(120, 32, 24); C_ACC = RGB(235, 90, 40);
+        C_OK = RGB(200, 60, 40); C_WARN = RGB(255, 110, 30); C_BAD = RGB(255, 40, 40); C_BAR = RGB(40, 8, 6);
+    }
+}
+
+enum { P_POS, P_SPEED, P_GNSS, P_TIME, P_TRIP, P_LINKS, P_BLE, P_SET, PAGES };
+enum { S_ORIENT, S_BRIGHT, S_NIGHT, S_TIMEOUT, S_LED, S_COORD, S_TZ, S_SPEED, S_RATE, S_GPSRESET, S_LOWBAT, S_POWER, S_BACK, SET_ITEMS };
+static bool isConfirmItem(uint8_t s) { return s == S_GPSRESET || s == S_POWER; }
 
 static int W() { return cv->width(); }
 static int H() { return cv->height(); }
@@ -46,20 +54,39 @@ static void textC(int xc, int y, uint8_t size, uint16_t col, const char *s)
     text(xc - (int)strlen(s) * 3 * size, y, size, col, s);
 }
 
-// The built-in font has no usable degree sign: draw the number followed by a small ring.
-static int degWidth(const char *num, uint8_t sz) { return (int)strlen(num) * 6 * sz + 5 * sz; }
-
-static void textDeg(int x, int y, uint8_t sz, uint16_t col, const char *num)
+// The built-in font has no usable degree sign: a '^' in the text is drawn as a small ring.
+static int gWidth(const char *s, uint8_t sz)
 {
-    text(x, y, sz, col, num);
-    cv->drawCircle(x + (int)strlen(num) * 6 * sz + 2 * sz, y + 2 * sz, sz > 1 ? sz : 1, col);
+    int w = 0;
+    for (; *s; s++) w += (*s == '^' ? 5 : 6) * sz;
+    return w;
 }
 
-static void textDegC(int xc, int y, uint8_t maxSize, uint16_t col, const char *num)
+static void drawG(int x, int y, uint8_t sz, uint16_t col, const char *s)
+{
+    for (; *s; s++) {
+        if (*s == '^') {
+            cv->drawCircle(x + 2 * sz, y + 2 * sz, sz > 1 ? sz : 1, col);
+            x += 5 * sz;
+        } else {
+            cv->drawChar(x, y, *s, col, col, sz);
+            x += 6 * sz;
+        }
+    }
+}
+
+static void textG(int x, int y, uint8_t maxSize, uint16_t col, const char *s)
 {
     uint8_t sz = maxSize;
-    while (sz > 1 && degWidth(num, sz) > W() - 4) sz--;
-    textDeg(xc - degWidth(num, sz) / 2, y, sz, col, num);
+    while (sz > 1 && x + gWidth(s, sz) > W() - 1) sz--;
+    drawG(x, y, sz, col, s);
+}
+
+static void textGC(int xc, int y, uint8_t maxSize, uint16_t col, const char *s)
+{
+    uint8_t sz = maxSize;
+    while (sz > 1 && gWidth(s, sz) > W() - 2) sz--;
+    drawG(xc - gWidth(s, sz) / 2, y, sz, col, s);
 }
 
 static uint8_t fitSize(int x, uint8_t maxSize, const char *s)
@@ -86,7 +113,9 @@ static void textCFit(int xc, int y, uint8_t maxSize, uint16_t col, const char *s
 void Ui::setBacklight(bool on)
 {
     _bl = on;
-    digitalWrite(PIN_TFT_BL, on ? LOW : HIGH);
+    // active low: duty 255 = off. PWM gives the brightness levels.
+    int duty = on ? 255 * kBrightPct[g_settings.brightIdx & 3] / 100 : 0;
+    analogWrite(PIN_TFT_BL, 255 - duty);
 }
 
 void Ui::applyRotation()
@@ -110,6 +139,7 @@ void Ui::begin()
     pinMode(PIN_BUTTON1, INPUT_PULLUP);
     delay(50);
 
+    applyPalette(g_settings.night);
     SPI1.begin();
     tft.init(135, 240);
     tft.setSPISpeed(8000000);
@@ -171,14 +201,19 @@ void Ui::onShort()
 
 void Ui::editNext()
 {
+    Settings &g = g_settings;
     switch (_sel) {
-    case 0:
-        g_settings.rotation = (g_settings.rotation + 1) & 3;
-        applyRotation();
-        break;
-    case 1: g_settings.timeoutIdx = (g_settings.timeoutIdx + 1) & 3; break;
-    case 2: g_settings.fixLed = !g_settings.fixLed; break;
-    case 3: _confirmOff = !_confirmOff; break;
+    case S_ORIENT: g.rotation = (g.rotation + 1) & 3; applyRotation(); break;
+    case S_BRIGHT: g.brightIdx = (g.brightIdx + 1) & 3; setBacklight(true); break;
+    case S_NIGHT: g.night = !g.night; break;
+    case S_TIMEOUT: g.timeoutIdx = (g.timeoutIdx + 1) & 3; break;
+    case S_LED: g.fixLed = !g.fixLed; break;
+    case S_COORD: g.coordFmt = (g.coordFmt + 1) % CF_COUNT; break;
+    case S_TZ: g.tzIdx = (g.tzIdx + 1) % kTzCount; break;
+    case S_SPEED: g.speedIdx = (g.speedIdx + 1) % kSpeedLimitCount; break;
+    case S_RATE: g.rateIdx = (g.rateIdx + 1) % 3; break;
+    case S_LOWBAT: g.lowBatOff = !g.lowBatOff; break;
+    default: _confirm = !_confirm; break; // GPS reset, power off: NO / YES
     }
 }
 
@@ -201,16 +236,21 @@ void Ui::onLong(Gnss &gnss, Battery &bat, Links &links, Trip &trip)
         }
         break;
     case MODE_SETTINGS:
-        if (_sel == SET_ITEMS - 1) {
-            _mode = MODE_MAIN; // Back
+        if (_sel == S_BACK) {
+            _mode = MODE_MAIN;
         } else {
             _mode = MODE_EDIT;
-            _confirmOff = false;
+            _confirm = false;
         }
         break;
     default: // MODE_EDIT: confirm and go back
-        if (_sel == 3 && _confirmOff) powerOff(gnss, links);
-        if (_sel != 3) settingsSave();
+        if (isConfirmItem(_sel)) {
+            if (_confirm && _sel == S_POWER) powerOff(gnss, links);
+            if (_confirm && _sel == S_GPSRESET) gnss.coldStart();
+        } else {
+            settingsSave();
+            if (_sel == S_RATE) gnss.applyRate();
+        }
         _mode = MODE_SETTINGS;
         break;
     }
@@ -248,6 +288,13 @@ void Ui::update(Gnss &gnss, Battery &bat, Links &links, Trip &trip)
 {
     handleButton(gnss, bat, links, trip);
     uint32_t now = millis();
+
+    // Empty battery: warn, then power off after a minute (unless USB powers the board).
+    bool empty = g_settings.lowBatOff && bat.percent() <= 2 && !bat.usbPower() && bat.volts() > 2.5f;
+    if (!empty) _lowSince = 0;
+    else if (!_lowSince) _lowSince = now ? now : 1;
+    else if (now - _lowSince > 60000) powerOff(gnss, links);
+
     uint32_t to = kTimeoutMs[g_settings.timeoutIdx];
     if (to && _bl && now - _lastActivity > to) setBacklight(false);
     if (!_bl) return;
@@ -259,6 +306,7 @@ void Ui::update(Gnss &gnss, Battery &bat, Links &links, Trip &trip)
 void Ui::draw(Gnss &gnss, Battery &bat, Links &links, Trip &trip)
 {
     if (!cv || !cv->getBuffer()) return;
+    applyPalette(g_settings.night);
     cv->fillScreen(C_BG);
     if (_mode != MODE_MAIN) {
         screenSettings();
@@ -267,14 +315,41 @@ void Ui::draw(Gnss &gnss, Battery &bat, Links &links, Trip &trip)
         case P_POS: pagePosition(gnss); break;
         case P_SPEED: pageSpeed(gnss); break;
         case P_GNSS: pageGnss(gnss); break;
+        case P_TIME: pageTime(gnss); break;
         case P_TRIP: pageTrip(trip); break;
         case P_LINKS: pageLinks(gnss, bat, links); break;
         case P_BLE: pageBle(links); break;
         default: pageSettingsEntry(); break;
         }
+        banner(gnss, bat);
     }
     statusBar(gnss, bat, links);
     tft.drawRGBBitmap(0, 0, cv->getBuffer(), W(), H());
+}
+
+// Bottom banner, flashing: speed over the alarm limit first, then the battery.
+void Ui::banner(Gnss &gnss, Battery &bat)
+{
+    TinyGPSPlus &g = gnss.gps;
+    uint16_t limit = kSpeedLimitKmh[g_settings.speedIdx % kSpeedLimitCount];
+    char b[40];
+    uint16_t bg = 0;
+    if (limit && gnss.fix() && g.speed.isValid() && g.speed.kmph() > limit) {
+        static const char *un[] = {"km/h", "mph", "kn"};
+        static const double div[] = {1.0, 1.609344, 1.852};
+        snprintf(b, sizeof b, "SPEED %d  LIMIT %d %s", (int)(g.speed.kmph() / div[_unit] + 0.5), (int)(limit / div[_unit] + 0.5), un[_unit]);
+        bg = C_BAD;
+    } else if (g_settings.lowBatOff && _lowSince) {
+        strcpy(b, "BATTERY EMPTY: POWER OFF");
+        bg = C_BAD;
+    } else if (bat.percent() <= 15 && !bat.usbPower()) {
+        snprintf(b, sizeof b, "LOW BATTERY %u%%", bat.percent());
+        bg = C_WARN;
+    }
+    if (!bg || (millis() / 500) % 2) return; // flashing: lit for half a second, dark for half
+    int h = 14, y = H() - h;
+    cv->fillRect(0, y, W(), h, bg);
+    textCFit(W() / 2, y + 3, 1, g_settings.night ? C_BG : RGB(255, 255, 255), b);
 }
 
 // ---------------------------------------------------------------------------
@@ -282,7 +357,7 @@ void Ui::draw(Gnss &gnss, Battery &bat, Links &links, Trip &trip)
 void Ui::statusBar(Gnss &gnss, Battery &bat, Links &links)
 {
     bool pt = portrait();
-    cv->fillRect(0, 0, W(), pt ? 28 : 15, RGB(20, 24, 32));
+    cv->fillRect(0, 0, W(), pt ? 28 : 15, C_BAR);
     char b[24];
     uint16_t col;
     if (!gnss.everSeen()) { strcpy(b, "NO GPS"); col = C_BAD; }
@@ -295,13 +370,13 @@ void Ui::statusBar(Gnss &gnss, Battery &bat, Links &links)
 
     // page dots (the settings screens keep the Settings dot lit)
     uint8_t cur = _mode == MODE_MAIN ? _page : P_SET;
-    int dx = pt ? W() - 3 - (PAGES * 8) + 4 : 76;
+    int dx = pt ? W() - 3 - (PAGES * 8) + 4 : 74;
     int dy = pt ? 21 : 7;
     for (uint8_t i = 0; i < PAGES; i++)
-        cv->fillCircle(dx + i * 8, dy, i == cur ? 3 : 2, i == cur ? C_FG : C_DIM);
+        cv->fillCircle(dx + i * (pt ? 8 : 7), dy, i == cur ? 3 : 2, i == cur ? C_FG : C_DIM);
 
     // links
-    int x = pt ? 3 : 132;
+    int x = pt ? 3 : 134;
     int ly = pt ? 18 : 4;
     if (links.usbOpen()) { text(x, ly, 1, C_ACC, "USB"); x += 22; }
     if (links.bleConnected()) text(x, ly, 1, links.bleStreaming() ? C_ACC : C_WARN, "BT");
@@ -332,15 +407,20 @@ void Ui::pagePosition(Gnss &gnss)
     bool metric = _unit != 1;
     char b[32];
     int y0 = pt ? 33 : 20;
+    int x0 = pt ? 2 : 4;
     uint16_t c = fix ? C_FG : C_DIM;
+    CoordFormat cf = (CoordFormat)(g_settings.coordFmt % CF_COUNT);
 
-    text(4, y0, 1, C_DIM, "LATITUDE");
-    if (g.location.isValid()) { fmtCoord(b, sizeof b, g.location.lat(), 'N', 'S', pt); textFit(pt ? 2 : 4, y0 + 9, 3, c, b); }
-    else textFit(pt ? 2 : 4, y0 + 9, 3, C_DIM, "-- no fix --");
+    CoordText ct;
+    bool have = g.location.isValid();
+    formatCoord(cf, have ? g.location.lat() : 0.0, have ? g.location.lng() : 0.0, pt, ct);
+    text(x0, y0, 1, C_DIM, ct.label1);
+    textG(x0, y0 + 9, 3, have ? c : C_DIM, have ? ct.val1 : "-- no fix --");
     int y1 = pt ? y0 + 40 : y0 + 42;
-    text(4, y1, 1, C_DIM, "LONGITUDE");
-    if (g.location.isValid()) { fmtCoord(b, sizeof b, g.location.lng(), 'E', 'W', pt); textFit(pt ? 2 : 4, y1 + 9, 3, c, b); }
-    else textFit(pt ? 2 : 4, y1 + 9, 3, C_DIM, "-- no fix --");
+    if (ct.label2[0]) {
+        text(x0, y1, 1, C_DIM, ct.label2);
+        textG(x0, y1 + 9, 3, have ? c : C_DIM, have ? ct.val2 : "-- no fix --");
+    }
 
     if (g.altitude.isValid()) snprintf(b, sizeof b, "%d %s", (int)(metric ? g.altitude.meters() : g.altitude.feet()), metric ? "m" : "ft");
     else strcpy(b, "-- m");
@@ -360,8 +440,8 @@ void Ui::pagePosition(Gnss &gnss)
         text(4, 152, 2, C_ACC, b);
         text(4, 176, 1, C_DIM, "HEADING");
         if (fix && g.course.isValid()) {
-            snprintf(b, sizeof b, "%d", (int)(g.course.deg() + 0.5) % 360);
-            textDeg(4, 186, 2, C_ACC, b);
+            snprintf(b, sizeof b, "%d^", (int)(g.course.deg() + 0.5) % 360);
+            textG(4, 186, 2, C_ACC, b);
         } else {
             text(4, 186, 2, C_ACC, "--");
         }
@@ -462,6 +542,78 @@ void Ui::pageGnss(Gnss &gnss)
         if (g.date.isValid()) snprintf(b, sizeof b, "%04u-%02u-%02u", g.date.year(), g.date.month(), g.date.day());
         else strcpy(b, "----/--/--");
         text(4, 220, 1, C_DIM, b);
+    }
+}
+
+// Local time (UTC plus the time zone from the settings) and sunrise / sunset for the position.
+void Ui::pageTime(Gnss &gnss)
+{
+    TinyGPSPlus &g = gnss.gps;
+    bool pt = portrait();
+    int tzMin = kTzQuarter[g_settings.tzIdx % kTzCount] * 15;
+    char tz[16], b[40];
+    formatTz(tz, sizeof tz, kTzQuarter[g_settings.tzIdx % kTzCount]);
+    bool haveT = g.time.isValid() && g.date.isValid() && g.date.year() > 2000;
+    DateTime utc = {0, 0, 0, 0, 0, 0}, loc = utc;
+    if (haveT) {
+        utc = {(int)g.date.year(), g.date.month(), g.date.day(), g.time.hour(), g.time.minute(), g.time.second()};
+        loc = shiftMinutes(utc, tzMin);
+    }
+    char lt[16], ut[16], dt[24];
+    if (haveT) {
+        snprintf(lt, sizeof lt, "%02d:%02d:%02d", loc.hour, loc.minute, loc.second);
+        snprintf(ut, sizeof ut, "%02d:%02d:%02d", utc.hour, utc.minute, utc.second);
+        snprintf(dt, sizeof dt, "%s %04d-%02d-%02d", weekdayName(weekday(loc.year, loc.month, loc.day)), loc.year, loc.month, loc.day);
+    } else {
+        strcpy(lt, "--:--:--"); strcpy(ut, "--:--:--"); strcpy(dt, "no GPS time");
+    }
+
+    // sun, from the last known position
+    char rs[12] = "--:--", ss[12] = "--:--", dl[32] = "";
+    if (haveT && g.location.isValid()) {
+        double rise, set;
+        int st;
+        sunTimes(g.location.lat(), g.location.lng(), utc.year, utc.month, utc.day, rise, set, st);
+        if (st == 0) {
+            auto fmt = [&](double utcH, char *out) {
+                int m = (int)lround(utcH * 60.0) + tzMin;
+                m = ((m % 1440) + 1440) % 1440;
+                snprintf(out, 12, "%02d:%02d", m / 60, m % 60);
+            };
+            fmt(rise, rs);
+            fmt(set, ss);
+            int len = (int)lround((set - rise) * 60.0);
+            len = ((len % 1440) + 1440) % 1440;
+            snprintf(dl, sizeof dl, "daylight %dh%02dm", len / 60, len % 60);
+        } else {
+            strcpy(dl, st == 1 ? "polar day: no sunset" : "polar night: no sunrise");
+        }
+    }
+
+    if (!pt) {
+        snprintf(b, sizeof b, "LOCAL  %s", tz);
+        text(6, 20, 1, C_DIM, b);
+        snprintf(b, sizeof b, "UTC %s", ut);
+        textR(236, 20, 1, C_DIM, b);
+        text(6, 30, 3, haveT ? C_FG : C_DIM, lt);
+        text(6, 58, 1, C_DIM, dt);
+        text(6, 76, 1, C_DIM, "SUNRISE");
+        text(126, 76, 1, C_DIM, "SUNSET");
+        text(6, 87, 3, C_WARN, rs);
+        text(126, 87, 3, C_WARN, ss);
+        text(6, 118, 1, C_DIM, dl);
+    } else {
+        text(4, 34, 1, C_DIM, "LOCAL");
+        text(4, 44, 1, C_DIM, tz);
+        textFit(4, 56, 3, haveT ? C_FG : C_DIM, lt);
+        text(4, 84, 1, C_DIM, dt);
+        text(4, 98, 1, C_DIM, "UTC");
+        text(4, 108, 2, C_DIM, ut);
+        text(4, 140, 1, C_DIM, "SUNRISE");
+        text(4, 150, 3, C_WARN, rs);
+        text(4, 182, 1, C_DIM, "SUNSET");
+        text(4, 192, 3, C_WARN, ss);
+        textFit(4, 224, 1, C_DIM, dl);
     }
 }
 
@@ -584,9 +736,8 @@ void Ui::pageSettingsEntry()
     int top = portrait() ? 30 : 17;
     int cy = top + (H() - top) / 2;
     textCFit(W() / 2, cy - 22, 2, C_ACC, "SETTINGS");
-    textCFit(W() / 2, cy + 4, 1, C_FG, "orientation");
-    textCFit(W() / 2, cy + 16, 1, C_FG, "screen off, fix LED");
-    textCFit(W() / 2, cy + 28, 1, C_FG, "power off");
+    textCFit(W() / 2, cy + 4, 1, C_FG, "display, units, GPS,");
+    textCFit(W() / 2, cy + 16, 1, C_FG, "alerts, power off");
     textCFit(W() / 2, H() - 12, 1, C_DIM, "hold: open");
 }
 
@@ -597,36 +748,57 @@ void Ui::screenSettings()
     int top = portrait() ? 30 : 17;
     int xc = W() / 2;
     char b[24];
-    static const char *names[SET_ITEMS] = {"ORIENTATION", "SCREEN OFF", "FIX LED", "POWER OFF", "BACK"};
+    static const char *names[SET_ITEMS] = {"ORIENTATION", "BRIGHTNESS", "NIGHT MODE", "SCREEN OFF", "FIX LED", "COORDINATES", "TIME ZONE",
+                                          "SPEED ALARM", "GPS RATE", "GPS RESET", "LOW BATTERY", "POWER OFF", "BACK"};
     snprintf(b, sizeof b, "SETTINGS %u/%u", _sel + 1, SET_ITEMS);
     textC(xc, top + 4, 1, C_DIM, b);
     textCFit(xc, top + (portrait() ? 22 : 18), 2, C_ACC, names[_sel]);
 
-    char v[16] = "";
+    Settings &g = g_settings;
+    char v[24] = "";
     uint16_t vc = C_FG;
     switch (_sel) {
-    case 0: snprintf(v, sizeof v, "%d", g_settings.rotation * 90); break;
-    case 1:
-        if (kTimeoutMs[g_settings.timeoutIdx]) snprintf(v, sizeof v, "%us", (unsigned)(kTimeoutMs[g_settings.timeoutIdx] / 1000));
+    case S_ORIENT: snprintf(v, sizeof v, "%d^", g.rotation * 90); break;
+    case S_BRIGHT: snprintf(v, sizeof v, "%u%%", kBrightPct[g.brightIdx & 3]); break;
+    case S_NIGHT: strcpy(v, g.night ? "ON" : "OFF"); vc = g.night ? C_OK : C_DIM; break;
+    case S_TIMEOUT:
+        if (kTimeoutMs[g.timeoutIdx & 3]) snprintf(v, sizeof v, "%us", (unsigned)(kTimeoutMs[g.timeoutIdx & 3] / 1000));
         else strcpy(v, "NEVER");
         break;
-    case 2: strcpy(v, g_settings.fixLed ? "ON" : "OFF"); vc = g_settings.fixLed ? C_OK : C_DIM; break;
-    case 3:
-        if (edit) { strcpy(v, _confirmOff ? "YES" : "NO"); vc = _confirmOff ? C_BAD : C_OK; }
+    case S_LED: strcpy(v, g.fixLed ? "ON" : "OFF"); vc = g.fixLed ? C_OK : C_DIM; break;
+    case S_COORD: strcpy(v, kCoordName[g.coordFmt % CF_COUNT]); break;
+    case S_TZ: formatTz(v, sizeof v, kTzQuarter[g.tzIdx % kTzCount]); break;
+    case S_SPEED: {
+        uint16_t lim = kSpeedLimitKmh[g.speedIdx % kSpeedLimitCount];
+        static const char *un[] = {"km/h", "mph", "kn"};
+        static const double div[] = {1.0, 1.609344, 1.852};
+        if (!lim) { strcpy(v, "OFF"); vc = C_DIM; }
+        else snprintf(v, sizeof v, "%d %s", (int)(lim / div[_unit] + 0.5), un[_unit]);
+        break;
+    }
+    case S_RATE: snprintf(v, sizeof v, "%u Hz", kRateHz[g.rateIdx % 3]); break;
+    case S_LOWBAT: strcpy(v, g.lowBatOff ? "AUTO OFF" : "WARN ONLY"); break;
+    case S_GPSRESET:
+    case S_POWER:
+        if (edit) { strcpy(v, _confirm ? "YES" : "NO"); vc = _confirm ? C_BAD : C_OK; }
         else strcpy(v, "...");
         break;
     default: strcpy(v, "<"); break;
     }
     int vy = top + (H() - top) / 2 - 4;
-    if (_sel == 0) textDegC(xc, vy, 3, vc, v);
-    else textCFit(xc, vy, 3, vc, v);
+    textGC(xc, vy, 3, vc, v);
     if (edit) cv->drawRoundRect(4, vy - 8, W() - 8, 40, 6, C_WARN);
 
     const char *h1, *h2 = nullptr;
     if (edit) {
-        if (_sel == 3) { h1 = "press: NO / YES"; h2 = _confirmOff ? "hold: POWER OFF" : "hold: cancel"; }
-        else { h1 = "press: change"; h2 = "hold: save, back"; }
-    } else if (_sel == SET_ITEMS - 1) {
+        if (isConfirmItem(_sel)) {
+            h1 = "press: NO / YES";
+            h2 = !_confirm ? "hold: cancel" : _sel == S_POWER ? "hold: POWER OFF" : "hold: COLD START";
+        } else {
+            h1 = "press: change";
+            h2 = "hold: save, back";
+        }
+    } else if (_sel == S_BACK) {
         h1 = "press: next"; h2 = "hold: exit settings";
     } else {
         h1 = "press: next"; h2 = "hold: edit";

@@ -26,6 +26,8 @@ private:
     void pagePosition(Gnss &gnss);
     void pageSpeed(Gnss &gnss);
     void pageGnss(Gnss &gnss);
+    void pageTime(Gnss &gnss);
+    void banner(Gnss &gnss, Battery &bat);
     void pageTrip(Trip &trip);
     void pageLinks(Gnss &gnss, Battery &bat, Links &links);
     void pageBle(Links &links);
@@ -36,7 +38,8 @@ private:
     uint8_t _unit = 0; // 0 km/h, 1 mph, 2 kn
     uint8_t _mode = MODE_MAIN;
     uint8_t _sel = 0;  // settings carousel screen
-    bool _confirmOff = false;
+    bool _confirm = false;
+    uint32_t _lowSince = 0;
     bool _bl = true;
     uint32_t _lastActivity = 0, _lastFrame = 0, _pressMs = 0;
     bool _down = false, _longDone = false;

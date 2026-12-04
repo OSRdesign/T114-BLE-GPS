@@ -1,5 +1,6 @@
 #include "gnss.h"
 #include "config.h"
+#include "settings.h"
 
 uint8_t nmeaChecksum(const char *body, size_t n)
 {
@@ -28,18 +29,19 @@ void Gnss::begin()
     pinMode(PIN_GPS_WAKE, OUTPUT);
     digitalWrite(PIN_GPS_WAKE, HIGH);
     delay(100);
-    openUart(false);
+    openUart(false, GPS_BAUD);
 }
 
-void Gnss::openUart(bool swapped)
+void Gnss::openUart(bool swapped, uint32_t baud)
 {
+    _baud = baud;
     _swapped = swapped;
     _rx = swapped ? PIN_GPS_B : PIN_GPS_A;
     _tx = swapped ? PIN_GPS_A : PIN_GPS_B;
     if (_uartOpen) Serial1.end();
     _uartOpen = true;
     Serial1.setPins(_rx, _tx);
-    Serial1.begin(GPS_BAUD);
+    Serial1.begin(baud);
     _stateMs = millis();
     _len = 0;
     _inLine = false;
@@ -78,12 +80,16 @@ void Gnss::poll(LineHandler onLine)
 
     uint32_t now = millis();
     // Wrong orientation or nothing there yet: flip every 2.5 s until a valid line shows up.
-    if (!_everValid && now - _stateMs > 2500) openUart(!_swapped);
+    if (!_everValid && now - _stateMs > 2500) {
+        _combo = (_combo + 1) & 3;
+        openUart(_combo & 1, _combo < 2 ? 9600 : 115200);
+    }
     // Receiver went quiet for a long time: try the other orientation too.
     if (_everValid && now - _lastValidMs > 30000) {
         _everValid = false;
         _configured = false;
-        openUart(!_swapped);
+        _combo = (_combo + 1) & 3;
+        openUart(_combo & 1, _combo < 2 ? 9600 : 115200);
     }
     if (now - _rateMs >= 1000) {
         _rate = (uint16_t)(_good - _rateBase);
@@ -162,9 +168,7 @@ void Gnss::configureReceiver()
     char b[48];
     snprintf(b, sizeof(b), "PCAS04,%d", GPS_SYSTEMS);
     sendPcas(b);
-    // GGA, GLL, GSA, GSV, RMC, VTG  (what most NMEA apps use)
-    sendPcas("PCAS03,1,0,1,1,1,1,0,0,0,0,,,0,0,,,,0");
-    sendPcas("PCAS02,1000"); // 1 Hz
+    applyRate();
 }
 
 void Gnss::powerOff()
@@ -173,4 +177,32 @@ void Gnss::powerOff()
     _uartOpen = false;
     digitalWrite(PIN_GPS_WAKE, LOW);
     digitalWrite(PIN_GPS_VEXT, LOW);
+}
+
+// Update rate 1 / 5 / 10 Hz. GGA and RMC come at every fix; GSA, GSV and VTG only once a second
+// (PCAS03 gives "every n fixes"). Above 1 Hz the receiver is moved to 115200 baud, because
+// 9600 baud cannot carry 10 fixes a second. The receiver forgets the speed when it loses power,
+// which is why the start-up search tries both speeds.
+void Gnss::applyRate()
+{
+    uint8_t r = g_settings.rateIdx < 3 ? g_settings.rateIdx : 0;
+    int hz = kRateHz[r];
+    char b[64];
+    snprintf(b, sizeof(b), "PCAS03,1,0,%d,%d,1,%d,0,0,0,0,,,0,0,,,,0", hz, hz, hz);
+    sendPcas(b);
+    snprintf(b, sizeof(b), "PCAS02,%d", 1000 / hz);
+    sendPcas(b);
+    uint32_t want = r == 0 ? 9600 : 115200;
+    if (want != _baud) {
+        sendPcas(want == 9600 ? "PCAS01,1" : "PCAS01,5");
+        delay(150);
+        openUart(_swapped, want);
+    }
+}
+
+void Gnss::coldStart()
+{
+    sendPcas("PCAS10,2");
+    _configured = false;
+    _lastValidMs = millis();
 }

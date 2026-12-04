@@ -11,6 +11,8 @@ public:
     void begin();
     void poll(LineHandler onLine);
     void powerOff();                 // GPS supply off, UART released
+    void applyRate();                // update rate from the settings (and the UART speed it needs)
+    void coldStart();                // forget almanac and position, search from scratch
 
     bool linkAlive() const;          // a valid sentence in the last 3 s
     bool everSeen() const { return _everValid; }
@@ -29,7 +31,7 @@ public:
     TinyGPSPlus gps;
 
 private:
-    void openUart(bool swapped);
+    void openUart(bool swapped, uint32_t baud);
     void handleLine(const char *line, size_t len, LineHandler onLine);
     void parseSentenceInfo(const char *line, size_t len);
     void configureReceiver();
@@ -38,6 +40,8 @@ private:
     size_t _len = 0;
     bool _inLine = false;
     bool _swapped = false;
+    uint32_t _baud = 9600;
+    uint8_t _combo = 0; // search order: (A,9600) (B,9600) (A,115200) (B,115200)
     bool _uartOpen = false;
     bool _everValid = false;
     bool _configured = false;
