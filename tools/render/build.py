@@ -27,7 +27,7 @@ for p in (gfx, tgp):
 
 work = tempfile.mkdtemp(prefix="t114render-")
 exe = os.path.join(work, "render.exe" if os.name == "nt" else "render")
-cmd = ["zig", "c++", "-std=c++17", "-O1", "-w", "-DARDUINO=100", '-DFW_VERSION="0.2.0"',
+cmd = ["zig", "c++", "-std=c++17", "-O1", "-w", "-DARDUINO=100", '-DFW_VERSION="0.3.0"',
        "-I", os.path.join(HERE, "shim"), "-I", os.path.join(ROOT, "src"), "-I", gfx, "-I", tgp,
        os.path.join(HERE, "render.cpp"), os.path.join(ROOT, "src", "ui.cpp"), os.path.join(ROOT, "src", "gnss.cpp"), os.path.join(ROOT, "src", "geo.cpp"),
        os.path.join(gfx, "Adafruit_GFX.cpp"), os.path.join(tgp, "TinyGPS++.cpp"), "-o", exe]
@@ -74,7 +74,7 @@ def montage(items, cols, path, title=None):
 
 
 os.makedirs(OUT, exist_ok=True)
-names = ["Position", "Speed and compass", "GNSS status", "Time and sun", "Trip computer", "Links and system", "BLE mode", "Settings"]
+names = ["Position", "Speed and compass", "GNSS status", "Time and sun", "Trip computer", "Links and system", "Bluetooth", "Settings"]
 raws_l = sorted(os.path.basename(p)[:-4] for p in glob.glob(os.path.join(raw, "land_0?_*.bin")) if "lns" not in p)
 raws_p = sorted(os.path.basename(p)[:-4] for p in glob.glob(os.path.join(raw, "port_0?_*.bin")))
 montage(list(zip(raws_l, names)), 4, os.path.join(OUT, "pages-landscape.png"), "Main pages, landscape (240 x 135)")
@@ -86,10 +86,12 @@ montage([("alert_night", "Night mode"), ("alert_speed", "Speed alarm (flashing b
         3, os.path.join(OUT, "alerts.png"), "Night mode and alerts")
 
 setn = ["Orientation", "Brightness", "Night mode", "Screen off", "Fix LED", "Coordinates", "Time zone", "Speed alarm", "GPS rate",
-        "GPS reset", "Low battery", "Power off", "Back"]
+        "GPS reset", "Low battery", "BLE PIN", "Forget paired", "Power off", "Back"]
 sets_l = [("set_land_%d" % i, n) for i, n in enumerate(setn)]
-sets_l += [("set_land_0_edit", "Orientation (editing)"), ("set_land_9_edit", "GPS reset (confirm)"), ("set_land_11_edit", "Power off (confirm)")]
+sets_l += [("set_land_0_edit", "Orientation (editing)"), ("set_land_9_edit", "GPS reset (confirm)"), ("set_land_12_edit", "Forget paired (confirm)"), ("set_land_13_edit", "Power off (confirm)")]
 montage(sets_l, 4, os.path.join(OUT, "settings-landscape.png"), "Settings carousel, landscape: press = next, hold = edit")
 sets_p = [("set_port_0_edit", "Orientation (editing)"), ("set_port_5", "Coordinates"), ("set_port_6", "Time zone"),
           ("set_port_7", "Speed alarm"), ("set_port_9_edit", "GPS reset (confirm)")]
 montage(sets_p, 5, os.path.join(OUT, "settings-portrait.png"), "Settings carousel, portrait")
+montage([("pair_land_pin", "Pairing request: PIN shown"), ("pair_land_ok", "Paired"), ("pair_land_fail", "Wrong PIN"), ("pair_port_pin", "Portrait")],
+        4, os.path.join(OUT, "pairing.png"), "Bluetooth pairing")

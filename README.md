@@ -2,7 +2,7 @@
 
 Firmware for the Heltec Mesh Node T114 (nRF52840, L76K GPS, ST7789 135x240 TFT).
 
-- **Handheld:** position (six coordinate formats), speed/heading compass, GNSS status, time and sun, trip computer, links/system, BLE mode, settings.
+- **Handheld:** position (six coordinate formats), speed/heading compass, GNSS status, time and sun, trip computer, links/system, Bluetooth, settings.
 - **Beacon:** every valid NMEA sentence from the GPS (RMC, GGA, GSA, GSV, VTG; checksum verified) is
   sent unchanged over **USB serial** and **BLE Nordic UART** (device name `T114-GPS`).
 - Output only: anything a host sends is discarded. No reset on DTR, no baud-rate dependence (USB CDC).
@@ -18,6 +18,10 @@ Coordinate formats, night mode and the flashing alert banners:
 ![Coordinate formats](docs/renders/coordinates.png)
 ![Night mode and alerts](docs/renders/alerts.png)
 
+Pairing prompt (PIN shown while a client pairs), then the result:
+
+![Pairing](docs/renders/pairing.png)
+
 Settings carousel (hold to edit, press to change, hold to save):
 
 ![Settings, landscape](docs/renders/settings-landscape.png)
@@ -27,14 +31,13 @@ Regenerate with `python tools/render/build.py` (needs `zig`, Pillow, and one `pi
 Unit tests for the coordinate, time and sun code: `python tools/test/run_tests.py`.
 
 ## Button (the only user button)
-Main carousel (8 pages: position, speed, GNSS, time and sun, trip, links, BLE mode, settings):
+Main carousel (8 pages: position, speed, GNSS, time and sun, trip, links, Bluetooth, settings):
 
 | Action | Result |
 |---|---|
 | short press | next page (wakes the screen) |
 | hold, speed page | cycle km/h, mph, kn (also changes altitude, trip and speed alarm units) |
 | hold, trip page | reset the trip |
-| hold, BLE mode page | switch BLE mode (NMEA / LNS), reboots, remembered |
 | hold, settings page | open the settings carousel |
 | hold, other pages | screen off |
 
@@ -54,6 +57,8 @@ The last screen, Back, leaves the settings on hold.
 | Speed alarm | off, 30, 50, 70, 90, 110, 130 km/h: a flashing banner while over the limit |
 | GPS rate | 1, 5, 10 Hz (applied on save). Above 1 Hz the receiver is moved to 115200 baud and only GGA and RMC are sent every fix, GSA, GSV and VTG once a second. |
 | GPS reset | cold start: forget almanac and position (short toggles NO / YES, hold confirms) |
+| BLE PIN | on (default): a client must pair with the PIN shown on the screen before it gets data; off: open, no pairing |
+| Forget paired | forget every paired device (short toggles NO / YES, hold confirms) |
 | Low battery | warning banner at 15 %; "auto off" also powers the board off after a minute at about 2 % (not while USB powers it) |
 | Power off | short toggles NO / YES, hold confirms. Everything is switched off (GPS, screen, BLE), the board goes into nRF52 System OFF (under 1 uA). Press **RST once** to boot it again (a double press enters the bootloader). The user button cannot wake it: it is also the bootloader's DFU button, so waking from it would enter OTA mode. |
 
@@ -77,13 +82,25 @@ The board shows up as a USB serial port (`COMx` on Windows, `/dev/ttyACM*` on Li
 - The L76K is configured once with CASIC `PCAS` commands: GPS+GLONASS+BeiDou, 1 Hz, GGA/GSA/GSV/RMC/VTG.
 - Pin map taken from the Meshtastic T114 variant. LoRa is not used yet.
 
-## BLE modes
-Switched on the last page (hold the button). Only the selected service is advertised and fed; the
-connection is dropped on a switch and the mode is stored in flash. USB always carries NMEA.
+## Bluetooth
+Both services are always on and advertised together, so one connection can use either (or both):
 
-**NMEA:** Nordic UART service `6E400001-B5A3-F393-E0A9-E50E24DCCA9E`, notify on TX `6E400003-...`.
+- **Nordic UART** `6E400001-B5A3-F393-E0A9-E50E24DCCA9E`: full NMEA text on notify TX `6E400003-...`.
+- **Location and Navigation Service** `0x1819`: 1 Hz notifications, described below.
 
-**LNS:** Location and Navigation Service `0x1819`, 1 Hz notifications, no pairing needed.
+One client at a time. USB always carries NMEA.
+
+**Pairing (BLE PIN setting, on by default).** When a client connects, the board asks it to pair. The
+BLE stack generates a random six digit PIN for each pairing; the T114 wakes its screen and shows it,
+and you type it on the phone or PC. After that the device is bonded (keys stored in flash) and
+reconnects without a PIN. A client that has not paired gets no NMEA and no location notifications,
+and is disconnected after a minute. A wrong PIN is refused and the link dropped. "Forget paired" in
+the settings erases all bonds (also remove the board in the phone or PC Bluetooth settings).
+With BLE PIN off nothing is asked and any client can connect.
+Limit: the services stay readable by an unpaired client (the Adafruit UART service cannot require
+encryption), they just never send position data before pairing.
+
+**LNS details** (1 Hz notifications):
 All integers little endian.
 
 | Characteristic | UUID | Access | Content |
@@ -96,12 +113,11 @@ All integers little endian.
 
 No fix: Location and Speed still goes out (status 0, or 3 with the last known position) so a client
 can show "searching". Also exposed: Battery Service (0x180F) and Device Information (0x180A).
-Not in LNS: per-satellite data, VDOP, fix mode details. Use NMEA mode (or USB) for the sky plot.
+Not in LNS: per-satellite data, VDOP, fix mode details. Use the Nordic UART service (or USB) for the sky plot.
 
-**Addresses:** each BLE mode has its own address (LNS = NMEA address with the lowest bit flipped), so
-clients that cache the GATT table per address (Windows, BlueZ, phones) see two separate devices and
-never mix up the services. Both advertise as `T114-GPS`; tell them apart by the advertised service
-(0x1819 = LNS, Nordic UART = NMEA).
+**Address:** the board uses its own base address with bit 1 flipped. Older versions (0.1.x) used other
+addresses, one per mode; clients cache the GATT table per address, so a device that was paired or
+cached with an older version simply shows up as a new one.
 
 ## License
 MIT, see `LICENSE`. Exception: `boards/heltec_t114.json` is adapted from the Meshtastic firmware

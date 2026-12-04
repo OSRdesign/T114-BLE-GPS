@@ -39,7 +39,13 @@ static bool s_usb = true, s_ble = true, s_stream = true;
 bool Links::usbOpen() const { return s_usb; }
 bool Links::bleConnected() const { return s_ble; }
 bool Links::bleStreaming() const { return s_stream; }
-void Links::toggleBleMode() { _mode = _mode == BLE_NUS ? BLE_LNS : BLE_NUS; }
+static bool s_pair = false;
+static int s_res = 0;
+bool Links::bleSecured() const { return s_ble; }
+bool Links::pairingActive() const { return s_pair; }
+const char *Links::pairingPin() const { return "428913"; }
+int Links::pairingResult() const { return s_res; }
+void Links::clearBonds() {}
 void Links::shutdown() {}
 bool Battery::usbPower() const { return false; }
 
@@ -166,7 +172,7 @@ int main(int argc, char **argv)
     g_ms += 2000;
     g_settings.tzIdx = 15; // UTC+1
 
-    static const char *pages[] = {"position", "speed", "gnss", "time", "trip", "links", "ble-nmea", "settings"};
+    static const char *pages[] = {"position", "speed", "gnss", "time", "trip", "links", "ble", "settings"};
     const int rotations[2] = {1, 0}; // landscape, portrait
     const char *rotName[2] = {"land", "port"};
     for (int r = 0; r < 2; r++) {
@@ -201,11 +207,21 @@ int main(int argc, char **argv)
             bat._pct = 10; bat._v = 3.55f;
             shot(dir, "alert_lowbat");
             bat._pct = 78; bat._v = 3.92f;
-            // LNS variant of the BLE page
-            for (int i = 0; i < 6; i++) press(false); // page 0 -> 6
-            links._mode = BLE_LNS;
-            shot(dir, "land_06_ble-lns");
-            links._mode = BLE_NUS;
+        }
+        // pairing prompt and its result, over whatever page is showing
+        {
+            char name[64];
+            s_pair = true;
+            snprintf(name, sizeof name, "pair_%s_pin", rotName[r]);
+            shot(dir, name);
+            s_pair = false;
+            s_res = 1;
+            snprintf(name, sizeof name, "pair_%s_ok", rotName[r]);
+            shot(dir, name);
+            s_res = 2;
+            snprintf(name, sizeof name, "pair_%s_fail", rotName[r]);
+            shot(dir, name);
+            s_res = 0;
         }
     }
 
@@ -222,12 +238,12 @@ int main(int argc, char **argv)
         update();
         for (int i = 0; i < 7; i++) press(false); // to the Settings page
         press(true);                              // open the carousel
-        for (int s = 0; s < 13; s++) {
+        for (int s = 0; s < 15; s++) {
             char name[64];
             snprintf(name, sizeof name, "set_%s_%d", rotName[r], s);
             shot(dir, name);
-            if (s != 12) {
-                bool confirm = s == 9 || s == 11;
+            if (s != 14) {
+                bool confirm = s == 9 || s == 12 || s == 13;
                 press(true); // edit
                 if (confirm) press(false); // NO -> YES
                 snprintf(name, sizeof name, "set_%s_%d_edit", rotName[r], s);

@@ -15,6 +15,7 @@ struct Settings {
     uint8_t speedIdx = 0;            // index into kSpeedLimitKmh (0 = off)
     uint8_t rateIdx = 0;             // index into kRateHz
     bool lowBatOff = true;           // power off automatically on an empty battery
+    bool blePin = true;              // BLE needs pairing with a PIN shown on the screen
 };
 
 extern Settings g_settings;

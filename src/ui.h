@@ -31,6 +31,7 @@ private:
     void pageTrip(Trip &trip);
     void pageLinks(Gnss &gnss, Battery &bat, Links &links);
     void pageBle(Links &links);
+    void pairingOverlay(Links &links);
     void pageSettingsEntry();
     void screenSettings();
 

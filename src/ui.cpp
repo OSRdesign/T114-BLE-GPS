@@ -29,8 +29,8 @@ static void applyPalette(bool night)
 }
 
 enum { P_POS, P_SPEED, P_GNSS, P_TIME, P_TRIP, P_LINKS, P_BLE, P_SET, PAGES };
-enum { S_ORIENT, S_BRIGHT, S_NIGHT, S_TIMEOUT, S_LED, S_COORD, S_TZ, S_SPEED, S_RATE, S_GPSRESET, S_LOWBAT, S_POWER, S_BACK, SET_ITEMS };
-static bool isConfirmItem(uint8_t s) { return s == S_GPSRESET || s == S_POWER; }
+enum { S_ORIENT, S_BRIGHT, S_NIGHT, S_TIMEOUT, S_LED, S_COORD, S_TZ, S_SPEED, S_RATE, S_GPSRESET, S_LOWBAT, S_BLEPIN, S_FORGET, S_POWER, S_BACK, SET_ITEMS };
+static bool isConfirmItem(uint8_t s) { return s == S_GPSRESET || s == S_FORGET || s == S_POWER; }
 
 static int W() { return cv->width(); }
 static int H() { return cv->height(); }
@@ -213,6 +213,7 @@ void Ui::editNext()
     case S_SPEED: g.speedIdx = (g.speedIdx + 1) % kSpeedLimitCount; break;
     case S_RATE: g.rateIdx = (g.rateIdx + 1) % 3; break;
     case S_LOWBAT: g.lowBatOff = !g.lowBatOff; break;
+    case S_BLEPIN: g.blePin = !g.blePin; break;
     default: _confirm = !_confirm; break; // GPS reset, power off: NO / YES
     }
 }
@@ -228,9 +229,6 @@ void Ui::onLong(Gnss &gnss, Battery &bat, Links &links, Trip &trip)
             _unit = (_unit + 1) % 3;
         } else if (_page == P_TRIP) {
             trip.reset();
-        } else if (_page == P_BLE) {
-            splash("switching BLE mode...");
-            links.toggleBleMode();
         } else {
             setBacklight(false);
         }
@@ -247,6 +245,7 @@ void Ui::onLong(Gnss &gnss, Battery &bat, Links &links, Trip &trip)
         if (isConfirmItem(_sel)) {
             if (_confirm && _sel == S_POWER) powerOff(gnss, links);
             if (_confirm && _sel == S_GPSRESET) gnss.coldStart();
+            if (_confirm && _sel == S_FORGET) links.clearBonds();
         } else {
             settingsSave();
             if (_sel == S_RATE) gnss.applyRate();
@@ -295,6 +294,10 @@ void Ui::update(Gnss &gnss, Battery &bat, Links &links, Trip &trip)
     else if (!_lowSince) _lowSince = now ? now : 1;
     else if (now - _lowSince > 60000) powerOff(gnss, links);
 
+    if (links.pairingActive() || links.pairingResult()) { // a pairing request wakes the screen and keeps it on
+        _lastActivity = now;
+        if (!_bl) setBacklight(true);
+    }
     uint32_t to = kTimeoutMs[g_settings.timeoutIdx];
     if (to && _bl && now - _lastActivity > to) setBacklight(false);
     if (!_bl) return;
@@ -324,6 +327,7 @@ void Ui::draw(Gnss &gnss, Battery &bat, Links &links, Trip &trip)
         banner(gnss, bat);
     }
     statusBar(gnss, bat, links);
+    pairingOverlay(links);
     tft.drawRGBBitmap(0, 0, cv->getBuffer(), W(), H());
 }
 
@@ -667,7 +671,7 @@ void Ui::pageLinks(Gnss &gnss, Battery &bat, Links &links)
 {
     bool pt = portrait();
     char b[48];
-    const char *mode = links.bleMode() == BLE_LNS ? "LNS" : "NMEA";
+    const char *mode = "NMEA+LNS";
     uint32_t s = millis() / 1000;
     uint16_t bc = links.bleStreaming() ? C_OK : links.bleConnected() ? C_WARN : C_DIM;
     if (!pt) {
@@ -708,26 +712,50 @@ void Ui::pageLinks(Gnss &gnss, Battery &bat, Links &links)
 void Ui::pageBle(Links &links)
 {
     bool pt = portrait();
-    bool lns = links.bleMode() == BLE_LNS;
-    const char *st = links.bleStreaming() ? "client streaming" : links.bleConnected() ? "connected, no notify" : "advertising";
+    bool pin = g_settings.blePin;
+    const char *st = !links.bleConnected() ? "advertising"
+                     : !links.bleSecured() ? (links.pairingActive() ? "pairing..." : "connected, not paired")
+                     : links.bleStreaming() ? "client streaming" : "paired, no notify";
     uint16_t sc = links.bleStreaming() ? C_OK : links.bleConnected() ? C_WARN : C_FG;
     if (!pt) {
-        text(6, 22, 2, C_ACC, "BLE MODE");
-        text(6, 42, 2, lns ? C_DIM : C_OK, lns ? "  NMEA" : "> NMEA");
-        text(6, 60, 1, C_DIM, "    Nordic UART, full NMEA text");
-        text(6, 74, 2, lns ? C_OK : C_DIM, lns ? "> LOCATION/NAV" : "  LOCATION/NAV");
-        text(6, 92, 1, C_DIM, "    standard service 0x1819, 1 Hz");
-        text(6, 108, 1, sc, st);
-        text(6, 122, 1, C_DIM, "hold: switch mode + reboot (USB: NMEA)");
+        text(6, 22, 2, C_ACC, "BLUETOOTH");
+        text(6, 44, 1, C_FG, BLE_NAME);
+        text(6, 58, 1, C_DIM, "Nordic UART  NMEA text");
+        text(6, 70, 1, C_DIM, "Location/Nav 0x1819, 1 Hz");
+        text(6, 88, 1, pin ? C_OK : C_WARN, pin ? "PIN pairing: ON (shown here)" : "PIN pairing: OFF (open)");
+        text(6, 106, 2, sc, st);
     } else {
-        text(4, 36, 2, C_ACC, "BLE MODE");
-        text(4, 64, 2, lns ? C_DIM : C_OK, lns ? "  NMEA" : "> NMEA");
-        text(4, 82, 1, C_DIM, "  Nordic UART text");
-        text(4, 104, 2, lns ? C_OK : C_DIM, lns ? "> LOC/NAV" : "  LOC/NAV");
-        text(4, 122, 1, C_DIM, "  svc 0x1819, 1 Hz");
-        text(4, 150, 1, sc, st);
-        text(4, 200, 1, C_DIM, "hold: switch mode");
-        text(4, 212, 1, C_DIM, "(reboots; USB: NMEA)");
+        text(4, 36, 2, C_ACC, "BLUETOOTH");
+        textFit(4, 62, 1, C_FG, BLE_NAME);
+        text(4, 84, 1, C_DIM, "Nordic UART");
+        text(4, 96, 1, C_DIM, "NMEA text");
+        text(4, 114, 1, C_DIM, "Location/Nav");
+        text(4, 126, 1, C_DIM, "0x1819, 1 Hz");
+        text(4, 150, 1, pin ? C_OK : C_WARN, pin ? "PIN pairing ON" : "PIN pairing OFF");
+        text(4, 162, 1, C_DIM, pin ? "PIN is shown here" : "anyone can connect");
+        textFit(4, 190, 1, sc, st);
+    }
+}
+
+// Full-screen PIN prompt while a client is pairing, then a short result message.
+void Ui::pairingOverlay(Links &links)
+{
+    int top = portrait() ? 28 : 15;
+    int xc = W() / 2, h = H() - top;
+    if (links.pairingActive()) {
+        cv->fillRect(0, top, W(), h, C_BG);
+        textCFit(xc, top + h * 12 / 100, 2, C_ACC, "PAIRING");
+        textCFit(xc, top + h * 30 / 100, 1, C_DIM, "type this PIN");
+        textCFit(xc, top + h * 30 / 100 + 11, 1, C_DIM, "on the other device");
+        char pin[12];
+        const char *p = links.pairingPin();
+        snprintf(pin, sizeof pin, "%.3s %.3s", p, p + 3);
+        textCFit(xc, top + h * 50 / 100, portrait() ? 3 : 4, C_FG, pin);
+        textCFit(xc, top + h * 88 / 100, 1, C_DIM, "random, one time");
+    } else if (int r = links.pairingResult()) {
+        int bh = 30, y = H() - bh;
+        cv->fillRect(0, y, W(), bh, r == 1 ? C_OK : C_BAD);
+        textCFit(xc, y + 10, 2, C_BG, r == 1 ? "PAIRED" : "PAIRING FAILED");
     }
 }
 
@@ -749,7 +777,7 @@ void Ui::screenSettings()
     int xc = W() / 2;
     char b[24];
     static const char *names[SET_ITEMS] = {"ORIENTATION", "BRIGHTNESS", "NIGHT MODE", "SCREEN OFF", "FIX LED", "COORDINATES", "TIME ZONE",
-                                          "SPEED ALARM", "GPS RATE", "GPS RESET", "LOW BATTERY", "POWER OFF", "BACK"};
+                                          "SPEED ALARM", "GPS RATE", "GPS RESET", "LOW BATTERY", "BLE PIN", "FORGET PAIRED", "POWER OFF", "BACK"};
     snprintf(b, sizeof b, "SETTINGS %u/%u", _sel + 1, SET_ITEMS);
     textC(xc, top + 4, 1, C_DIM, b);
     textCFit(xc, top + (portrait() ? 22 : 18), 2, C_ACC, names[_sel]);
@@ -778,7 +806,9 @@ void Ui::screenSettings()
     }
     case S_RATE: snprintf(v, sizeof v, "%u Hz", kRateHz[g.rateIdx % 3]); break;
     case S_LOWBAT: strcpy(v, g.lowBatOff ? "AUTO OFF" : "WARN ONLY"); break;
+    case S_BLEPIN: strcpy(v, g.blePin ? "ON" : "OFF"); vc = g.blePin ? C_OK : C_WARN; break;
     case S_GPSRESET:
+    case S_FORGET:
     case S_POWER:
         if (edit) { strcpy(v, _confirm ? "YES" : "NO"); vc = _confirm ? C_BAD : C_OK; }
         else strcpy(v, "...");
@@ -793,7 +823,7 @@ void Ui::screenSettings()
     if (edit) {
         if (isConfirmItem(_sel)) {
             h1 = "press: NO / YES";
-            h2 = !_confirm ? "hold: cancel" : _sel == S_POWER ? "hold: POWER OFF" : "hold: COLD START";
+            h2 = !_confirm ? "hold: cancel" : _sel == S_POWER ? "hold: POWER OFF" : _sel == S_FORGET ? "hold: FORGET ALL" : "hold: COLD START";
         } else {
             h1 = "press: change";
             h2 = "hold: save, back";
