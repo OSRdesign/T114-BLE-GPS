@@ -162,7 +162,7 @@ void Gnss::configureReceiver()
     char b[48];
     snprintf(b, sizeof(b), "PCAS04,%d", GPS_SYSTEMS);
     sendPcas(b);
-    // GGA, GLL, GSA, GSV, RMC, VTG  (what Deck Atlas and most apps use)
+    // GGA, GLL, GSA, GSV, RMC, VTG  (what most NMEA apps use)
     sendPcas("PCAS03,1,0,1,1,1,1,0,0,0,0,,,0,0,,,,0");
     sendPcas("PCAS02,1000"); // 1 Hz
 }

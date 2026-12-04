@@ -1,0 +1,89 @@
+"""Builds the host renderer with zig c++, runs it and writes the PNG renders to docs/renders.
+
+Needs: zig (any recent), Python with Pillow, and the PlatformIO libraries already fetched
+(run `pio run` once so .pio/libdeps exists).
+Usage: python tools/render/build.py
+"""
+import glob
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+
+from PIL import Image, ImageDraw
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+HERE = os.path.dirname(os.path.abspath(__file__))
+LIBS = os.path.join(ROOT, ".pio", "libdeps", "t114")
+OUT = os.path.join(ROOT, "docs", "renders")
+SCALE = 2
+
+gfx = os.path.join(LIBS, "Adafruit GFX Library", "src")
+tgp = os.path.join(LIBS, "TinyGPSPlus", "src")
+for p in (gfx, tgp):
+    if not os.path.isdir(p):
+        sys.exit("missing library folder %s (run `pio run` first)" % p)
+
+work = tempfile.mkdtemp(prefix="t114render-")
+exe = os.path.join(work, "render.exe" if os.name == "nt" else "render")
+cmd = ["zig", "c++", "-std=c++17", "-O1", "-w", "-DARDUINO=100", '-DFW_VERSION="0.1.0"',
+       "-I", os.path.join(HERE, "shim"), "-I", os.path.join(ROOT, "src"), "-I", gfx, "-I", tgp,
+       os.path.join(HERE, "render.cpp"), os.path.join(ROOT, "src", "ui.cpp"), os.path.join(ROOT, "src", "gnss.cpp"),
+       os.path.join(gfx, "Adafruit_GFX.cpp"), os.path.join(tgp, "TinyGPS++.cpp"), "-o", exe]
+print(" ".join(cmd[:3]), "...")
+subprocess.check_call(cmd)
+
+raw = os.path.join(work, "raw")
+os.makedirs(raw)
+subprocess.check_call([exe, raw])
+
+
+def load(name):
+    with open(os.path.join(raw, name + ".bin"), "rb") as f:
+        w, h = struct.unpack("<ii", f.read(8))
+        data = struct.unpack("<%dH" % (w * h), f.read(w * h * 2))
+    img = Image.new("RGB", (w, h))
+    px = img.load()
+    for i, v in enumerate(data):
+        r, g, b = (v >> 11) & 31, (v >> 5) & 63, v & 31
+        px[i % w, i // w] = ((r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2))
+    return img.resize((w * SCALE, h * SCALE), Image.NEAREST)
+
+
+def montage(items, cols, path, title=None):
+    """items: list of (raw name, caption)."""
+    pad, cap, bg = 14, 22, (24, 26, 32)
+    imgs = [(load(n), c) for n, c in items]
+    cw = max(i.width for i, _ in imgs)
+    ch = max(i.height for i, _ in imgs)
+    rows = (len(imgs) + cols - 1) // cols
+    top = 34 if title else pad
+    sheet = Image.new("RGB", (cols * (cw + pad) + pad, top + rows * (ch + cap + pad)), bg)
+    d = ImageDraw.Draw(sheet)
+    if title:
+        d.text((pad, 10), title, fill=(235, 235, 235))
+    for k, (img, caption) in enumerate(imgs):
+        x = pad + (k % cols) * (cw + pad) + (cw - img.width) // 2
+        y = top + (k // cols) * (ch + cap + pad)
+        d.rectangle([x - 2, y - 2, x + img.width + 1, y + img.height + 1], outline=(70, 74, 84))
+        sheet.paste(img, (x, y))
+        d.text((x, y + img.height + 6), caption, fill=(160, 165, 175))
+    sheet.save(path, optimize=True)
+    print("wrote", os.path.relpath(path, ROOT))
+
+
+os.makedirs(OUT, exist_ok=True)
+names = ["Position", "Speed and compass", "GNSS status", "Trip computer", "Links and system", "BLE mode", "Settings"]
+raws_l = sorted(os.path.basename(p)[:-4] for p in glob.glob(os.path.join(raw, "land_0?_*.bin")) if "lns" not in p)
+raws_p = sorted(os.path.basename(p)[:-4] for p in glob.glob(os.path.join(raw, "port_0?_*.bin")))
+montage(list(zip(raws_l, names)), 4, os.path.join(OUT, "pages-landscape.png"), "Main pages, landscape (240 x 135)")
+montage(list(zip(raws_p, names)), 4, os.path.join(OUT, "pages-portrait.png"), "Main pages, portrait (135 x 240)")
+
+sets_l = [("set_land_0", "Orientation"), ("set_land_0_edit", "Orientation (edit)"), ("set_land_1", "Screen off"),
+          ("set_land_1_edit", "Screen off (edit)"), ("set_land_2", "Fix LED"), ("set_land_3", "Power off"),
+          ("set_land_3_edit", "Power off (confirm)"), ("set_land_4", "Back"), ("land_05_ble-lns", "BLE mode, LNS selected")]
+montage(sets_l, 3, os.path.join(OUT, "settings-landscape.png"), "Settings carousel, landscape")
+sets_p = [("set_port_0", "Orientation"), ("set_port_0_edit", "Orientation (edit)"), ("set_port_1", "Screen off"),
+          ("set_port_2", "Fix LED"), ("set_port_3_edit", "Power off (confirm)")]
+montage(sets_p, 5, os.path.join(OUT, "settings-portrait.png"), "Settings carousel, portrait")

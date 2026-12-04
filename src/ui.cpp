@@ -46,6 +46,22 @@ static void textC(int xc, int y, uint8_t size, uint16_t col, const char *s)
     text(xc - (int)strlen(s) * 3 * size, y, size, col, s);
 }
 
+// The built-in font has no usable degree sign: draw the number followed by a small ring.
+static int degWidth(const char *num, uint8_t sz) { return (int)strlen(num) * 6 * sz + 5 * sz; }
+
+static void textDeg(int x, int y, uint8_t sz, uint16_t col, const char *num)
+{
+    text(x, y, sz, col, num);
+    cv->drawCircle(x + (int)strlen(num) * 6 * sz + 2 * sz, y + 2 * sz, sz > 1 ? sz : 1, col);
+}
+
+static void textDegC(int xc, int y, uint8_t maxSize, uint16_t col, const char *num)
+{
+    uint8_t sz = maxSize;
+    while (sz > 1 && degWidth(num, sz) > W() - 4) sz--;
+    textDeg(xc - degWidth(num, sz) / 2, y, sz, col, num);
+}
+
 static uint8_t fitSize(int x, uint8_t maxSize, const char *s)
 {
     uint8_t sz = maxSize;
@@ -61,7 +77,7 @@ static void textFit(int x, int y, uint8_t maxSize, uint16_t col, const char *s)
 static void textCFit(int xc, int y, uint8_t maxSize, uint16_t col, const char *s)
 {
     uint8_t sz = maxSize;
-    while (sz > 1 && (int)strlen(s) * 6 * sz > W() - 4) sz--;
+    while (sz > 1 && (int)strlen(s) * 6 * sz > W() - 2) sz--;
     textC(xc, y, sz, col, s);
 }
 
@@ -343,8 +359,12 @@ void Ui::pagePosition(Gnss &gnss)
         if (v < 0) strcpy(b, "--"); else snprintf(b, sizeof b, "%.1f %s", v, un[_unit]);
         text(4, 152, 2, C_ACC, b);
         text(4, 176, 1, C_DIM, "HEADING");
-        if (fix && g.course.isValid()) snprintf(b, sizeof b, "%d\xF8", (int)(g.course.deg() + 0.5) % 360); else strcpy(b, "--");
-        text(4, 186, 2, C_ACC, b);
+        if (fix && g.course.isValid()) {
+            snprintf(b, sizeof b, "%d", (int)(g.course.deg() + 0.5) % 360);
+            textDeg(4, 186, 2, C_ACC, b);
+        } else {
+            text(4, 186, 2, C_ACC, "--");
+        }
         if (g.hdop.isValid()) snprintf(b, sizeof b, "HDOP %.1f", g.hdop.hdop()); else strcpy(b, "HDOP --");
         text(4, 214, 1, C_DIM, b);
         if (g.location.isValid()) snprintf(b, sizeof b, "age %us", (unsigned)(g.location.age() / 1000)); else b[0] = 0;
@@ -378,7 +398,7 @@ void Ui::pageSpeed(Gnss &gnss)
     } else {
         textCFit(W() / 2, 36, 7, fix ? C_FG : C_DIM, b);
         textC(W() / 2, 94, 2, C_ACC, unitName[_unit]);
-        cx = W() / 2; cy = 180; r = 44;
+        cx = W() / 2; cy = 186; r = 42;
     }
     cv->drawCircle(cx, cy, r, C_DIM);
     textC(cx, cy - r - 10, 1, C_DIM, "N");
@@ -541,9 +561,9 @@ void Ui::pageBle(Links &links)
     uint16_t sc = links.bleStreaming() ? C_OK : links.bleConnected() ? C_WARN : C_FG;
     if (!pt) {
         text(6, 22, 2, C_ACC, "BLE MODE");
-        text(6, 46, 2, lns ? C_DIM : C_OK, lns ? "  NMEA" : "> NMEA");
-        text(6, 62, 1, C_DIM, "    Nordic UART, full NMEA text");
-        text(6, 76, 2, lns ? C_OK : C_DIM, lns ? "> LOCATION/NAV" : "  LOCATION/NAV");
+        text(6, 42, 2, lns ? C_DIM : C_OK, lns ? "  NMEA" : "> NMEA");
+        text(6, 60, 1, C_DIM, "    Nordic UART, full NMEA text");
+        text(6, 74, 2, lns ? C_OK : C_DIM, lns ? "> LOCATION/NAV" : "  LOCATION/NAV");
         text(6, 92, 1, C_DIM, "    standard service 0x1819, 1 Hz");
         text(6, 108, 1, sc, st);
         text(6, 122, 1, C_DIM, "hold: switch mode + reboot (USB: NMEA)");
@@ -552,7 +572,7 @@ void Ui::pageBle(Links &links)
         text(4, 64, 2, lns ? C_DIM : C_OK, lns ? "  NMEA" : "> NMEA");
         text(4, 82, 1, C_DIM, "  Nordic UART text");
         text(4, 104, 2, lns ? C_OK : C_DIM, lns ? "> LOC/NAV" : "  LOC/NAV");
-        text(4, 122, 1, C_DIM, "  service 0x1819, 1 Hz");
+        text(4, 122, 1, C_DIM, "  svc 0x1819, 1 Hz");
         text(4, 150, 1, sc, st);
         text(4, 200, 1, C_DIM, "hold: switch mode");
         text(4, 212, 1, C_DIM, "(reboots; USB: NMEA)");
@@ -564,8 +584,9 @@ void Ui::pageSettingsEntry()
     int top = portrait() ? 30 : 17;
     int cy = top + (H() - top) / 2;
     textCFit(W() / 2, cy - 22, 2, C_ACC, "SETTINGS");
-    textCFit(W() / 2, cy + 4, 1, C_FG, "orientation, screen off,");
-    textCFit(W() / 2, cy + 16, 1, C_FG, "fix LED, power off");
+    textCFit(W() / 2, cy + 4, 1, C_FG, "orientation");
+    textCFit(W() / 2, cy + 16, 1, C_FG, "screen off, fix LED");
+    textCFit(W() / 2, cy + 28, 1, C_FG, "power off");
     textCFit(W() / 2, H() - 12, 1, C_DIM, "hold: open");
 }
 
@@ -584,7 +605,7 @@ void Ui::screenSettings()
     char v[16] = "";
     uint16_t vc = C_FG;
     switch (_sel) {
-    case 0: snprintf(v, sizeof v, "%d\xF8", g_settings.rotation * 90); break;
+    case 0: snprintf(v, sizeof v, "%d", g_settings.rotation * 90); break;
     case 1:
         if (kTimeoutMs[g_settings.timeoutIdx]) snprintf(v, sizeof v, "%us", (unsigned)(kTimeoutMs[g_settings.timeoutIdx] / 1000));
         else strcpy(v, "NEVER");
@@ -597,7 +618,8 @@ void Ui::screenSettings()
     default: strcpy(v, "<"); break;
     }
     int vy = top + (H() - top) / 2 - 4;
-    textCFit(xc, vy, 3, vc, v);
+    if (_sel == 0) textDegC(xc, vy, 3, vc, v);
+    else textCFit(xc, vy, 3, vc, v);
     if (edit) cv->drawRoundRect(4, vy - 8, W() - 8, 40, 6, C_WARN);
 
     const char *h1, *h2 = nullptr;

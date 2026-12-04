@@ -7,6 +7,19 @@ Firmware for the Heltec Mesh Node T114 (nRF52840, L76K GPS, ST7789 135x240 TFT).
   sent unchanged over **USB serial** and **BLE Nordic UART** (device name `T114-GPS`).
 - Output only: anything a host sends is discarded. No reset on DTR, no baud-rate dependence (USB CDC).
 
+## Screens
+Rendered from the real UI code (`tools/render`, no mock-up), with invented GPS data.
+
+![Main pages, landscape](docs/renders/pages-landscape.png)
+![Main pages, portrait](docs/renders/pages-portrait.png)
+
+Settings carousel (hold to edit, press to change, hold to save):
+
+![Settings, landscape](docs/renders/settings-landscape.png)
+![Settings, portrait](docs/renders/settings-portrait.png)
+
+Regenerate with `python tools/render/build.py` (needs `zig`, Pillow, and one `pio run` first).
+
 ## Button (the only user button)
 Main carousel (7 pages: position, speed, GNSS, trip, links, BLE mode, settings):
 
@@ -38,10 +51,9 @@ pio run                         # builds .pio/build/t114/firmware.uf2
 ```
 Double-tap RST on the T114, then `powershell -File tools\flash.ps1` (or drag `firmware.uf2` onto the drive).
 
-## Deck Atlas
-Atlas Port = Auto only opens known GPS USB ids, and this board is not one of them. In
-Settings > GPS receiver choose Port = the `/dev/ttyACM*` of the T114 (add your user to `dialout`).
-Speed can stay Auto.
+## Using the USB output
+The board shows up as a USB serial port (`COMx` on Windows, `/dev/ttyACM*` on Linux; add your user to
+`dialout`). Any NMEA 0183 program can read it; the baud rate is ignored.
 
 ## Notes
 - GPS UART RX/TX orientation is auto detected at boot (pins P1.05 / P1.07), L76K at 9600 baud.
