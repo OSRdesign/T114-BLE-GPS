@@ -1,0 +1,81 @@
+# T114 BLE GPS: handheld + NMEA / LNS beacon
+
+Firmware for the Heltec Mesh Node T114 (nRF52840, L76K GPS, ST7789 135x240 TFT).
+
+- **Handheld:** position, speed/heading compass, GNSS status, trip computer, links/system, BLE mode, settings.
+- **Beacon:** every valid NMEA sentence from the GPS (RMC, GGA, GSA, GSV, VTG; checksum verified) is
+  sent unchanged over **USB serial** and **BLE Nordic UART** (device name `T114-GPS`).
+- Output only: anything a host sends is discarded. No reset on DTR, no baud-rate dependence (USB CDC).
+
+## Button (the only user button)
+Main carousel (7 pages: position, speed, GNSS, trip, links, BLE mode, settings):
+
+| Action | Result |
+|---|---|
+| short press | next page (wakes the screen) |
+| hold, speed page | cycle km/h, mph, kn (also changes altitude and trip units) |
+| hold, trip page | reset the trip |
+| hold, BLE mode page | switch BLE mode (NMEA / LNS), reboots, remembered |
+| hold, settings page | open the settings carousel |
+| hold, other pages | screen off |
+
+Settings carousel (one screen per setting): **short** = next screen, **hold** = edit it.
+While editing: **short** = change the value (applied live), **hold** = save and go back.
+The last screen, Back, leaves the settings on hold.
+
+| Setting | Values |
+|---|---|
+| Orientation | 0, 90, 180, 270 degrees (portrait and landscape layouts) |
+| Screen off | 10 s, 30 s, 60 s, never (default 30 s; streaming continues with the screen off) |
+| Fix LED | on / off (green LED blinks every 2 s while there is a fix) |
+| Power off | short toggles NO / YES, hold confirms. Everything is switched off (GPS, screen, BLE), the board goes into nRF52 System OFF (under 1 uA). Press **RST once** to boot it again (a double press enters the bootloader). The user button cannot wake it: it is also the bootloader's DFU button, so waking from it would enter OTA mode. |
+
+Settings are stored in flash when an edit is saved.
+
+## Build and flash
+```
+pio run                         # builds .pio/build/t114/firmware.uf2
+```
+Double-tap RST on the T114, then `powershell -File tools\flash.ps1` (or drag `firmware.uf2` onto the drive).
+
+## Deck Atlas
+Atlas Port = Auto only opens known GPS USB ids, and this board is not one of them. In
+Settings > GPS receiver choose Port = the `/dev/ttyACM*` of the T114 (add your user to `dialout`).
+Speed can stay Auto.
+
+## Notes
+- GPS UART RX/TX orientation is auto detected at boot (pins P1.05 / P1.07), L76K at 9600 baud.
+- The L76K is configured once with CASIC `PCAS` commands: GPS+GLONASS+BeiDou, 1 Hz, GGA/GSA/GSV/RMC/VTG.
+- Pin map taken from the Meshtastic T114 variant. LoRa is not used yet.
+
+## BLE modes
+Switched on the last page (hold the button). Only the selected service is advertised and fed; the
+connection is dropped on a switch and the mode is stored in flash. USB always carries NMEA.
+
+**NMEA:** Nordic UART service `6E400001-B5A3-F393-E0A9-E50E24DCCA9E`, notify on TX `6E400003-...`.
+
+**LNS:** Location and Navigation Service `0x1819`, 1 Hz notifications, no pairing needed.
+All integers little endian.
+
+| Characteristic | UUID | Access | Content |
+|---|---|---|---|
+| LN Feature | 0x2A6A | read | uint32 bits 0,2,3,4,6,10,11,15,20 |
+| Location and Speed | 0x2A67 | notify | flags uint16, then the fields whose flag is set, in this order: |
+| | | | speed uint16 (0.01 m/s, bit0), location lat/lon sint32 (1e-7 deg, bit2), elevation sint24 (0.01 m, bit3), heading uint16 (0.01 deg, bit4, only above 3 km/h), UTC date time 7 bytes (year u16, month, day, h, m, s, bit6) |
+| | | | flags bits 7-8: position status 0 none, 1 ok, 3 last known; bit 9: 3D fix |
+| Position Quality | 0x2A69 | read, notify | flags uint16, satellites in solution u8 (bit0), in view u8 (bit1), HDOP u8 in 0.2 steps (bit5, when known); bits 7-8 position status |
+
+No fix: Location and Speed still goes out (status 0, or 3 with the last known position) so a client
+can show "searching". Also exposed: Battery Service (0x180F) and Device Information (0x180A).
+Not in LNS: per-satellite data, VDOP, fix mode details. Use NMEA mode (or USB) for the sky plot.
+
+**Addresses:** each BLE mode has its own address (LNS = NMEA address with the lowest bit flipped), so
+clients that cache the GATT table per address (Windows, BlueZ, phones) see two separate devices and
+never mix up the services. Both advertise as `T114-GPS`; tell them apart by the advertised service
+(0x1819 = LNS, Nordic UART = NMEA).
+
+## License
+MIT, see `LICENSE`. Exception: `boards/heltec_t114.json` is adapted from the Meshtastic firmware
+repository (GPL-3.0) and `variants/heltec_t114/` follows its T114 pin map (the file headers keep the
+original Arduino / Adafruit LGPL notices). Check those terms before reusing those files elsewhere.
+Not affiliated with Heltec or Meshtastic.
