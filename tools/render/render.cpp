@@ -67,6 +67,9 @@ struct FakeNav : NavSource {
     bool pauseNav() override { return eng.pause(); }
     bool resumeNav() override { return eng.resume(g_ms); }
     void stopNav() override { eng.stop(g_ms); pump(); }
+    bool nextPoint() override { return eng.next(g_ms); }
+    bool previousPoint() override { return eng.previous(g_ms); }
+    bool reverseRoute() override { return eng.reverseRoute(g_ms); }
     void pump()
     {
         nav::Event e;
@@ -200,7 +203,57 @@ static void shot(const char *dir, const char *name)
     g_ms += 300;
     feedFix(48.8571, 2.2918, 36.0, 38, 245, 101); // keep the data fresh
     update();
+    fprintf(stderr, "shot %s page %d mode %d xte %d off %d ms %u\n", name, (int)ui._page, (int)ui._mode, (int)fakeNav.eng.state().xteCm, (int)fakeNav.eng.state().offRoute, (unsigned)g_ms);
     save(dir, name);
+}
+
+static void routeScenes(const char *dir, const char *rn)
+{
+    char name[64];
+    // a hiking route north-east of the Eiffel Tower, 7 points
+    std::vector<nav::RoutePoint> pts;
+    const char *labels[] = {"Start", "Pont", "Turn left", "Lookout", "Col", "Hut", "Summit"};
+    double la = 48.8571, lo = 2.2918;
+    for (int i = 0; i < 7; i++) {
+        nav::RoutePoint p;
+        p.lat = (int32_t)llround(la * 1e7);
+        p.lon = (int32_t)llround(lo * 1e7);
+        strncpy(p.label, labels[i], 12);
+        pts.push_back(p);
+        nav::destination(la, lo, 20 + 15 * i, 380 + 40 * i, la, lo);
+    }
+    nav::ArrayPoints src(pts.data(), (uint16_t)pts.size());
+    fakeNav.eng = nav::Engine();
+    fakeNav.eng.startRoute(7, "Sentier des Crêtes", 40, false, src, false, nav::START_INDEX, 3, g_ms);
+    fakeNav.pump();
+    update();
+    // standing on the leg line, then 35 m beside it, then 90 m beside it
+    double a1 = pts[2].lat / 1e7, o1 = pts[2].lon / 1e7, a2 = pts[3].lat / 1e7, o2 = pts[3].lon / 1e7;
+    double brg = nav::bearingDeg(a1, o1, a2, o2), len = nav::distanceM(a1, o1, a2, o2);
+    double pl, po;
+    nav::destination(a1, o1, brg, len * 0.45, pl, po);
+    double sl, so;
+    nav::destination(pl, po, brg + 90, 22, sl, so);
+    for (int i = 0; i < 20; i++) { g_ms += 1000; fakeNav.fix(sl, so, 1.4, brg); ui._lastActivity = g_ms; }
+    snprintf(name, sizeof name, "route_%s_track", rn); shot(dir, name);
+    nav::destination(pl, po, brg - 90, 90, sl, so);
+    for (int i = 0; i < 12; i++) { g_ms += 1000; fakeNav.fix(sl, so, 1.4, brg); ui._lastActivity = g_ms; }
+    fprintf(stderr, "off: xte %d offRoute %d leg %d\n", (int)fakeNav.eng.state().xteCm, (int)fakeNav.eng.state().offRoute, (int)fakeNav.eng.state().leg);
+    snprintf(name, sizeof name, "route_%s_off", rn); shot(dir, name);
+    g_ms = (g_ms / 1000 + 1) * 1000;
+    snprintf(name, sizeof name, "route_%s_off_lit", rn); shot(dir, name);
+    press(true); // hold: route menu
+    snprintf(name, sizeof name, "route_%s_menu", rn); shot(dir, name);
+    press(false);
+    snprintf(name, sizeof name, "route_%s_menu_next", rn); shot(dir, name);
+    ui._lastActivity = g_ms;
+    press(true); // NEXT PT: skips a point and closes the menu
+    // arrive at the last point
+    fakeNav.eng.restart(g_ms);
+    while (fakeNav.eng.next(g_ms)) {}
+    for (int i = 0; i < 6; i++) { g_ms += 1000; fakeNav.fix(pts[6].lat / 1e7, pts[6].lon / 1e7, 0.0, brg); ui._lastActivity = g_ms; }
+    snprintf(name, sizeof name, "route_%s_done", rn); shot(dir, name);
+    fakeNav.stopNav();
 }
 
 static void navScenes(const char *dir, const char *rn)
@@ -218,9 +271,9 @@ static void navScenes(const char *dir, const char *rn)
         update(); // the new target brings the screen to the NAV page
     };
     start("Cabane du Col");
-    for (int i = 0; i < 15; i++) { g_ms += 1000; fakeNav.fix(plat, plon, 3.0, 15.0); }
+    for (int i = 0; i < 15; i++) { g_ms += 1000; fakeNav.fix(plat, plon, 3.0, 15.0); ui._lastActivity = g_ms; }
     snprintf(name, sizeof name, "nav_%s_moving", rn); shot(dir, name);
-    for (int i = 0; i < 14; i++) { g_ms += 1000; fakeNav.fix(plat, plon, 0.0, 15.0); }
+    for (int i = 0; i < 14; i++) { g_ms += 1000; fakeNav.fix(plat, plon, 0.0, 15.0); ui._lastActivity = g_ms; }
     snprintf(name, sizeof name, "nav_%s_northup", rn); shot(dir, name);
     fakeNav.post(nav::EV_DIST_ALERT, 500, "Cabane du Col");
     snprintf(name, sizeof name, "nav_%s_alert", rn); shot(dir, name);
@@ -299,6 +352,7 @@ int main(int argc, char **argv)
             s_res = 0;
         }
         navScenes(dir, rotName[r]);
+        routeScenes(dir, rotName[r]);
     }
 
     // settings carousel (landscape and portrait), with a few non-default values

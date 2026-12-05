@@ -28,6 +28,8 @@ static void applyPalette(bool night)
     }
 }
 
+// entries of the navigation menu
+enum { NM_PAUSE, NM_NEXT, NM_PREV, NM_REVERSE, NM_STOP, NM_BACK };
 enum { P_POS, P_NAV, P_SPEED, P_GNSS, P_TIME, P_TRIP, P_LINKS, P_BLE, P_SET, PAGES };
 enum { S_ORIENT, S_BRIGHT, S_NIGHT, S_TIMEOUT, S_LED, S_COORD, S_TZ, S_SPEED, S_RATE, S_GPSRESET, S_LOWBAT, S_BLEPIN, S_FORGET, S_POWER, S_BACK, SET_ITEMS };
 static bool isConfirmItem(uint8_t s) { return s == S_GPSRESET || s == S_FORGET || s == S_POWER; }
@@ -35,6 +37,42 @@ static bool isConfirmItem(uint8_t s) { return s == S_GPSRESET || s == S_FORGET |
 static int W() { return cv->width(); }
 static int H() { return cv->height(); }
 static bool portrait() { return cv->height() > cv->width(); }
+
+// Names arrive as UTF-8; the built-in font is CP437. Accented letters it has are mapped, the rest fall back to the plain
+// letter (or '?'). Only strings with bytes >= 0x80 are touched.
+static const char *fold(const char *s)
+{
+    static char bufs[4][44];
+    static uint8_t next = 0;
+    bool high = false;
+    for (const char *p = s; *p; p++)
+        if ((uint8_t)*p >= 0x80) { high = true; break; }
+    if (!high) return s;
+    // CP437 byte (or ASCII fallback) for U+00C0..U+00FF
+    static const uint8_t l1[64] = {
+        'A', 'A', 'A', 'A', 0x8E, 0x8F, 0x92, 0x80, 'E', 0x90, 'E', 'E', 'I', 'I', 'I', 'I',
+        'D', 0xA5, 'O', 'O', 'O', 'O', 0x99, 'x', 'O', 'U', 'U', 'U', 0x9A, 'Y', 'P', 0xE1,
+        0x85, 0xA0, 0x83, 'a', 0x84, 0x86, 0x91, 0x87, 0x8A, 0x82, 0x88, 0x89, 0x8D, 0xA1, 0x8C, 0x8B,
+        'd', 0xA4, 0x95, 0xA2, 0x93, 'o', 0x94, '/', 'o', 0x97, 0xA3, 0x96, 0x81, 'y', 'p', 0x98};
+    char *o = bufs[next++ & 3];
+    size_t n = 0;
+    const uint8_t *p = (const uint8_t *)s;
+    while (*p && n < 43) {
+        uint8_t c = *p;
+        if (c < 0x80) { o[n++] = (char)c; p++; }
+        else if (c == 0xC3 && p[1] >= 0x80 && p[1] <= 0xBF) { o[n++] = (char)l1[p[1] - 0x80]; p += 2; }
+        else if (c == 0xC2 && p[1] == 0xB0) { o[n++] = (char)0xF8; p += 2; }           // degree sign
+        else if (c == 0xC5 && p[1] == 0x93) { o[n++] = 'o'; if (n < 43) o[n++] = 'e'; p += 2; } // oe
+        else if (c == 0xC5 && p[1] == 0x92) { o[n++] = 'O'; if (n < 43) o[n++] = 'E'; p += 2; }
+        else {                                                                            // anything else: one '?' per character
+            o[n++] = '?';
+            p++;
+            while ((*p & 0xC0) == 0x80) p++;
+        }
+    }
+    o[n] = 0;
+    return o;
+}
 
 static void text(int x, int y, uint8_t size, uint16_t col, const char *s)
 {
@@ -126,6 +164,7 @@ void Ui::applyRotation()
     if (cv && cv->width() == w && cv->height() == h) return;
     delete cv;
     cv = new GFXcanvas16(w, h);
+    cv->cp437(true); // CP437 glyph numbering (accented letters, degree sign)
     tft.fillScreen(C_BG);
     _lastFrame = 0;
 }
@@ -195,7 +234,7 @@ void Ui::onShort()
     switch (_mode) {
     case MODE_MAIN: _page = (_page + 1) % PAGES; break;
     case MODE_SETTINGS: _sel = (_sel + 1) % SET_ITEMS; break;
-    case MODE_NAV: _navSel = (_navSel + 1) % 3; break;
+    case MODE_NAV: _navSel = (_navSel + 1) % navMenuCount(); break;
     default: editNext(); break;
     }
 }
@@ -239,8 +278,14 @@ void Ui::onLong(Gnss &gnss, Battery &bat, Links &links, Trip &trip)
         break;
     case MODE_NAV:
         if (_nav) {
-            if (_navSel == 0) { if (!_nav->navState().paused) _nav->pauseNav(); else _nav->resumeNav(); }
-            if (_navSel == 1) _nav->stopNav();
+            switch (navMenuId(_navSel)) {
+            case NM_PAUSE: if (!_nav->navState().paused) _nav->pauseNav(); else _nav->resumeNav(); break;
+            case NM_NEXT: _nav->nextPoint(); break;
+            case NM_PREV: _nav->previousPoint(); break;
+            case NM_REVERSE: _nav->reverseRoute(); break;
+            case NM_STOP: _nav->stopNav(); break;
+            default: break;
+            }
         }
         _mode = MODE_MAIN;
         break;
@@ -306,7 +351,7 @@ void Ui::update(Gnss &gnss, Battery &bat, Links &links, Trip &trip, NavSource &n
         _navSerial = es;
         nav::Event ev;
         if (nav.recentEvent(ev, 1000) && (ev.code == nav::EV_NAV_STARTED || ev.code == nav::EV_WP_REACHED || ev.code == nav::EV_DIST_ALERT ||
-                                          ev.code == nav::EV_ROUTE_COMPLETE || ev.code == nav::EV_OFF_ROUTE)) {
+                                          ev.code == nav::EV_ROUTE_COMPLETE || ev.code == nav::EV_OFF_ROUTE || ev.code == nav::EV_BACK_ON_ROUTE)) {
             if (ev.code == nav::EV_NAV_STARTED && _mode == MODE_MAIN) _page = P_NAV;
             _lastActivity = now;
             if (!_bl) setBacklight(true);
@@ -361,6 +406,51 @@ void Ui::draw(Gnss &gnss, Battery &bat, Links &links, Trip &trip)
 }
 
 // Bottom banner, flashing: speed over the alarm limit first, then the battery.
+static void fmtDistance(char *out, size_t n, uint32_t dm, bool imperial)
+{
+    double m = dm / 10.0;
+    if (imperial) {
+        double ft = m * 3.28084;
+        if (ft < 1000) snprintf(out, n, "%d ft", (int)(ft + 0.5));
+        else if (ft < 52800 * 10) snprintf(out, n, "%.2f mi", ft / 5280.0);
+        else snprintf(out, n, "%d mi", (int)(ft / 5280.0 + 0.5));
+    } else if (m < 1000) {
+        snprintf(out, n, "%d m", (int)(m + 0.5));
+    } else if (m < 10000) {
+        snprintf(out, n, "%.2f km", m / 1000.0);
+    } else if (m < 100000) {
+        snprintf(out, n, "%.1f km", m / 1000.0);
+    } else {
+        snprintf(out, n, "%d km", (int)(m / 1000.0 + 0.5));
+    }
+}
+
+static void fmtEta(char *out, size_t n, uint32_t s)
+{
+    if (s == nav::kEtaUnknown) snprintf(out, n, "ETA --");
+    else if (s < 90) snprintf(out, n, "ETA %us", (unsigned)s);
+    else if (s < 3600) snprintf(out, n, "ETA %u min", (unsigned)((s + 30) / 60));
+    else snprintf(out, n, "ETA %uh%02u", (unsigned)(s / 3600), (unsigned)(s / 60 % 60));
+}
+
+// banners for these events (steady, a few seconds)
+static bool navBannerEvent(const nav::Event &e)
+{
+    return e.code == nav::EV_WP_REACHED || e.code == nav::EV_DIST_ALERT || e.code == nav::EV_ROUTE_COMPLETE || e.code == nav::EV_BACK_ON_ROUTE;
+}
+
+uint8_t Ui::navMenuCount() const
+{
+    return _nav && _nav->navState().mode == nav::MODE_ROUTE ? 6 : 3;
+}
+
+uint8_t Ui::navMenuId(uint8_t i) const
+{
+    static const uint8_t route[6] = {NM_PAUSE, NM_NEXT, NM_PREV, NM_REVERSE, NM_STOP, NM_BACK};
+    static const uint8_t go[3] = {NM_PAUSE, NM_STOP, NM_BACK};
+    return navMenuCount() == 6 ? route[i % 6] : go[i % 3];
+}
+
 void Ui::banner(Gnss &gnss, Battery &bat)
 {
     TinyGPSPlus &g = gnss.gps;
@@ -374,12 +464,19 @@ void Ui::banner(Gnss &gnss, Battery &bat)
         static const double div[] = {1.0, 1.609344, 1.852};
         snprintf(b, sizeof b, "SPEED %d  LIMIT %d %s", (int)(g.speed.kmph() / div[_unit] + 0.5), (int)(limit / div[_unit] + 0.5), un[_unit]);
         bg = C_BAD;
-    } else if (_nav && _nav->recentEvent(ev, 6000) && (ev.code == nav::EV_WP_REACHED || ev.code == nav::EV_DIST_ALERT)) {
-        if (ev.code == nav::EV_WP_REACHED) { snprintf(b, sizeof b, "REACHED %s", ev.name); bg = C_OK; }
+    } else if (_nav && _nav->navState().active && _nav->navState().offRoute) {
+        char d[16];
+        fmtDistance(d, sizeof d, (uint32_t)(abs(_nav->navState().xteCm) / 10), _unit == 1);
+        snprintf(b, sizeof b, "OFF ROUTE %s %s", d, _nav->navState().xteCm > 0 ? "right" : "left");
+        bg = C_BAD; // flashing: it stays until you are back
+    } else if (_nav && _nav->recentEvent(ev, 6000) && navBannerEvent(ev)) {
+        if (ev.code == nav::EV_WP_REACHED) { snprintf(b, sizeof b, "REACHED %s", fold(ev.name)); bg = C_OK; }
+        else if (ev.code == nav::EV_ROUTE_COMPLETE) { snprintf(b, sizeof b, "ROUTE COMPLETE"); bg = C_OK; }
+        else if (ev.code == nav::EV_BACK_ON_ROUTE) { snprintf(b, sizeof b, "BACK ON ROUTE"); bg = C_OK; }
         else {
             bool imp = _unit == 1;
-            if (imp) snprintf(b, sizeof b, "%s in %d ft", ev.name, (int)(ev.value * 3.28084 + 0.5));
-            else snprintf(b, sizeof b, "%s in %d m", ev.name, (int)ev.value);
+            if (imp) snprintf(b, sizeof b, "%s in %d ft", fold(ev.name), (int)(ev.value * 3.28084 + 0.5));
+            else snprintf(b, sizeof b, "%s in %d m", fold(ev.name), (int)ev.value);
             bg = C_WARN;
         }
         steady = true;
@@ -827,33 +924,6 @@ void Ui::drawArrow(int cx, int cy, int r, float deg, uint16_t color, bool filled
     }
 }
 
-static void fmtDistance(char *out, size_t n, uint32_t dm, bool imperial)
-{
-    double m = dm / 10.0;
-    if (imperial) {
-        double ft = m * 3.28084;
-        if (ft < 1000) snprintf(out, n, "%d ft", (int)(ft + 0.5));
-        else if (ft < 52800 * 10) snprintf(out, n, "%.2f mi", ft / 5280.0);
-        else snprintf(out, n, "%d mi", (int)(ft / 5280.0 + 0.5));
-    } else if (m < 1000) {
-        snprintf(out, n, "%d m", (int)(m + 0.5));
-    } else if (m < 10000) {
-        snprintf(out, n, "%.2f km", m / 1000.0);
-    } else if (m < 100000) {
-        snprintf(out, n, "%.1f km", m / 1000.0);
-    } else {
-        snprintf(out, n, "%d km", (int)(m / 1000.0 + 0.5));
-    }
-}
-
-static void fmtEta(char *out, size_t n, uint32_t s)
-{
-    if (s == nav::kEtaUnknown) snprintf(out, n, "ETA --");
-    else if (s < 90) snprintf(out, n, "ETA %us", (unsigned)s);
-    else if (s < 3600) snprintf(out, n, "ETA %u min", (unsigned)((s + 30) / 60));
-    else snprintf(out, n, "ETA %uh%02u", (unsigned)(s / 3600), (unsigned)(s / 60 % 60));
-}
-
 // Guidance to the current target: an arrow (up = direction of travel while moving, north up otherwise),
 // the distance, bearing, ETA.
 void Ui::pageNav()
@@ -875,12 +945,14 @@ void Ui::pageNav()
     uint16_t col = s.arrived ? C_OK : live ? C_ACC : C_DIM;
     char b[40];
 
-    int R = pt ? 44 : 40;
+    bool routeMode = s.mode == nav::MODE_ROUTE;
+    int R = pt ? (routeMode ? 34 : 44) : 40;
     int cx = pt ? xc : 56;
-    int cy = pt ? top + 28 + R + 6 : top + (H() - top) / 2 - 2;
+    int cy = pt ? top + (routeMode ? 36 : 28) + R + 6 : top + (H() - top) / 2 - 2;
     cv->drawCircle(cx, cy, R + 5, C_DIM);
     nav::Event bev;
-    bool bannerUp = _nav->recentEvent(bev, 6000) && (bev.code == nav::EV_WP_REACHED || bev.code == nav::EV_DIST_ALERT);
+    bool route = s.mode == nav::MODE_ROUTE;
+    bool bannerUp = (_nav->recentEvent(bev, 6000) && navBannerEvent(bev)) || s.offRoute;
     if (s.arrived) {
         cv->fillCircle(cx, cy, R * 3 / 4, C_OK); // a check mark: the bottom banner may be covering the status text
         for (int o = -1; o <= 1; o++) {
@@ -901,8 +973,14 @@ void Ui::pageNav()
 
     // text block
     int x0 = pt ? 4 : 116;
-    int y = pt ? top + 4 : top + 4;
-    textFit(x0, y, 2, C_FG, s.name);
+    int y = top + 4;
+    if (route) { // route name, then the point being walked to: "3/9 Turn left"
+        textFit(x0, y - 1, 1, C_DIM, fold(s.name));
+        snprintf(b, sizeof b, "%u/%u %s", (unsigned)(s.leg + 1), (unsigned)s.legs, fold(s.label));
+        textFit(x0, y + 10, 1, C_FG, b);
+    } else {
+        textFit(x0, y, 2, C_FG, fold(s.name));
+    }
     int dy = pt ? cy + R + 14 : top + 26;
     if (s.haveFix) {
         fmtDistance(b, sizeof b, s.distanceDm, imperial);
@@ -919,9 +997,36 @@ void Ui::pageNav()
             textG(x0 + (pt ? 66 : 0), ly + (pt ? 0 : 12), 1, C_DIM, b);
         }
         fmtEta(b, sizeof b, s.etaS);
+        if (route) { // and what is left of the whole route
+            char rem[16];
+            fmtDistance(rem, sizeof rem, s.remainingM * 10, imperial);
+            size_t n = strlen(b);
+            snprintf(b + n, sizeof b - n, "  %s", rem);
+        }
         text(x0, ly + (pt ? 14 : 24), 1, C_DIM, b);
     }
-    const char *st = s.arrived ? "ARRIVED" : s.paused ? "PAUSED" : !s.gpsOk ? "GPS LOST" : nullptr;
+    const char *st = s.arrived ? (route ? "ROUTE DONE" : "ARRIVED") : s.paused ? "PAUSED" : !s.gpsOk ? "GPS LOST" : nullptr;
+    if (route && s.leg > 0 && s.haveFix && !st) { // cross-track: how far off the line, left or right
+        int x1 = pt ? 4 : x0, x2 = W() - 5, bw = x2 - x1, by = H() - 21;
+        double corr = s.corridorM ? s.corridorM : 50;
+        double xt = s.xteCm / 100.0;
+        bool onLine = fabs(xt) < 2.0;
+        char d[16];
+        fmtDistance(d, sizeof d, (uint32_t)(abs(s.xteCm) / 10), imperial);
+        snprintf(b, sizeof b, onLine ? "on the line" : "%s %s", d, xt > 0 ? "right of line" : "left of line");
+        uint16_t bc = fabs(xt) <= corr ? C_OK : C_BAD;
+        text(x1, by - 11, 1, bc, b);
+        cv->drawRect(x1, by, bw, 8, C_DIM);
+        int half = bw / 2, cxm = x1 + half;
+        int tick = (int)(half * 2.0 / 3.0); // the corridor edge sits at two thirds of the half width
+        cv->drawFastVLine(cxm - tick, by, 8, C_DIM);
+        cv->drawFastVLine(cxm + tick, by, 8, C_DIM);
+        double f = xt / (corr * 1.5);
+        if (f > 1) f = 1;
+        if (f < -1) f = -1;
+        int mx = cxm + (int)(f * (half - 3));
+        cv->fillRect(mx - 2, by + 1, 5, 6, bc);
+    }
     if (!bannerUp) { // the banner takes the bottom lines for a few seconds
         if (st) textCFit(pt ? xc : (x0 + W()) / 2, H() - 24, 2, s.arrived ? C_OK : s.paused ? C_WARN : C_BAD, st);
         textC(pt ? xc : (x0 + W()) / 2, H() - 10, 1, C_DIM, "hold: menu");
@@ -934,10 +1039,18 @@ void Ui::screenNavMenu()
     int top = portrait() ? 30 : 17;
     int xc = W() / 2;
     textC(xc, top + 4, 1, C_DIM, "NAVIGATION");
-    textCFit(xc, top + (portrait() ? 22 : 18), 1, C_FG, s.name);
-    static const char *names[3] = {"PAUSE", "STOP", "BACK"};
-    const char *item = _navSel == 0 && s.paused ? "RESUME" : names[_navSel];
-    textGC(xc, top + (H() - top) / 2 - 4, 3, _navSel == 1 ? C_BAD : C_ACC, item);
+    if (s.mode == nav::MODE_ROUTE) {
+        char b[40];
+        textCFit(xc, top + (portrait() ? 22 : 18), 1, C_FG, fold(s.name));
+        snprintf(b, sizeof b, "point %u of %u", (unsigned)(s.leg + 1), (unsigned)s.legs);
+        textCFit(xc, top + (portrait() ? 34 : 29), 1, C_DIM, b);
+    } else {
+        textCFit(xc, top + (portrait() ? 22 : 18), 1, C_FG, fold(s.name));
+    }
+    uint8_t id = navMenuId(_navSel % navMenuCount());
+    static const char *names[] = {"PAUSE", "NEXT PT", "PREV PT", "REVERSE", "STOP", "BACK"};
+    const char *item = id == NM_PAUSE && s.paused ? "RESUME" : names[id];
+    textGC(xc, top + (H() - top) / 2 - 4, 3, id == NM_STOP ? C_BAD : C_ACC, item);
     textCFit(xc, H() - 22, 1, C_DIM, "press: next");
     textCFit(xc, H() - 11, 1, C_DIM, "hold: do it");
 }

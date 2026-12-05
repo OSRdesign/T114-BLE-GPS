@@ -12,4 +12,7 @@ public:
     virtual bool pauseNav() = 0;
     virtual bool resumeNav() = 0;
     virtual void stopNav() = 0;
+    virtual bool nextPoint() = 0;     // routes only
+    virtual bool previousPoint() = 0;
+    virtual bool reverseRoute() = 0;
 };

@@ -18,6 +18,9 @@ public:
     bool pauseNav() override;
     bool resumeNav() override;
     void stopNav() override;
+    bool nextPoint() override;
+    bool previousPoint() override;
+    bool reverseRoute() override;
 
     bool arrivedRecently(uint32_t ms) const; // for the LED
     size_t waypointCount() const { return _store.count(); }
@@ -25,13 +28,15 @@ public:
     // used by the emit callback
     void emit(uint8_t channel, const uint8_t *frame, size_t len);
     uint32_t freeBytes() const;
+    bool persist() { return saveNow(); }
 
 private:
     void load();
-    void save();
+    bool saveNow();   // streams the whole state into the other flash slot, then re-points the route index into it
     void pumpChannel(uint8_t ch, Links &links, uint32_t now);
 
     navlink::WaypointStore _store;
+    // routes live in flash and are read in place; see RouteStore
     nav::Engine _engine;
     navlink::Server *_server = nullptr;
     navlink::FrameParser _parser[navlink::Server::kChannels];

@@ -8,6 +8,9 @@
 #ifndef NAVLINK_MAX_WP
 #define NAVLINK_MAX_WP 32
 #endif
+#ifndef NAVLINK_MAX_RT
+#define NAVLINK_MAX_RT 8
+#endif
 
 namespace navlink {
 
@@ -36,6 +39,7 @@ enum Feature : uint32_t { F_WAYPOINTS = 1u << 0, F_ROUTES = 1u << 1, F_NAV = 1u 
 
 // ---- low level ----
 uint16_t crc16(const uint8_t *d, size_t n, uint16_t crc = 0xFFFF);
+uint32_t crc32(const uint8_t *d, size_t n, uint32_t crc = 0); // zlib's: crc = crc32(d, n, crc) to continue
 size_t cobsEncode(const uint8_t *in, size_t n, uint8_t *out); // out needs n + n/254 + 1 bytes
 bool cobsDecode(const uint8_t *in, size_t n, uint8_t *out, size_t cap, size_t &outLen);
 size_t encodeFrame(uint8_t type, uint8_t seq, const uint8_t *payload, size_t plen, uint8_t *out, size_t cap); // 0 = too big
@@ -119,9 +123,89 @@ private:
     uint32_t rev_ = 0;
 };
 
+// ---- routes ----
+// Wire point: lat i32, lon i32, flags u8, label str (at most 12 bytes). Stored point: fixed 21 bytes, label zero padded,
+// so a route is an array that can be read in place from flash.
+constexpr size_t kPointBytes = 21;
+constexpr size_t kMaxLabel = 12;
+
+Status readRoutePoint(Reader &r, nav::RoutePoint &p);
+void writeRoutePoint(Writer &w, const nav::RoutePoint &p);
+void packPoint(const nav::RoutePoint &p, uint8_t *rec);   // -> kPointBytes
+bool unpackPoint(const uint8_t *rec, nav::RoutePoint &p); // false: coordinates or label invalid
+
+struct RouteInfo {
+    uint32_t id = 0;
+    uint8_t flags = 0; // bit 0 loop
+    uint16_t corridor = 0, npoints = 0;
+    uint32_t lengthM = 0;
+    char name[25] = "";
+    const uint8_t *pts = nullptr; // npoints * kPointBytes, in flash (persisted) or in the staging buffer
+};
+
+class RouteStore;
+bool parseState(const uint8_t *in, size_t n, WaypointStore *s, RouteStore *r, nav::Engine *e);
+
+class RouteStore {
+public:
+    size_t count() const { return n_; }
+    const RouteInfo *at(size_t i) const { return i < n_ ? &rt_[i] : nullptr; }
+    const RouteInfo *find(uint32_t id) const;
+    size_t del(uint32_t id);
+    void clear();
+
+    struct IndexBackup { RouteInfo rt[NAVLINK_MAX_RT]; size_t n = 0; };
+    void backup(IndexBackup &b) const { for (size_t i = 0; i < n_; i++) b.rt[i] = rt_[i]; b.n = n_; }
+    void restore(const IndexBackup &b) { for (size_t i = 0; i < b.n; i++) rt_[i] = b.rt[i]; n_ = b.n; }
+
+    // upload in progress (one at a time)
+    bool staging() const { return staging_; }
+    uint8_t owner() const { return owner_; }
+    uint16_t nextExpected() const { return next_; }
+    uint32_t stagedCrc() const { return crc_; }
+    uint32_t &crcRef() { return crc_; }
+    const RouteInfo &stagedInfo() const { return stage_; }
+    void begin(uint8_t owner, const RouteInfo &hdr);
+    bool append(const uint8_t *recs, uint16_t count); // after the points already held
+    void abort() { staging_ = false; }
+    bool commitStaged(uint32_t lengthM);              // adds or replaces; the entry points into the staging buffer
+    void rollbackStaged();                            // undo commitStaged (persisting failed)
+    // read the persisted routes again (after a save: the pointers move to the new copy in flash)
+    bool attach(const uint8_t *section, size_t len);  // false: invalid, the index is left alone
+
+private:
+    RouteInfo rt_[NAVLINK_MAX_RT];
+    size_t n_ = 0;
+    uint8_t stagedBuf_[NAV_MAX_ROUTE_PTS * kPointBytes];
+    RouteInfo stage_;
+    bool staging_ = false, haveReplaced_ = false;
+    uint8_t owner_ = 0;
+    uint16_t next_ = 0;
+    uint32_t crc_ = 0;
+    RouteInfo replaced_;
+    size_t replacedAt_ = 0;
+    friend bool parseState(const uint8_t *, size_t, WaypointStore *, RouteStore *, nav::Engine *);
+};
+
+// Adapter so the engine can read a stored route.
+struct StoredPoints : nav::PointSource {
+    const RouteInfo &ri;
+    explicit StoredPoints(const RouteInfo &r) : ri(r) {}
+    uint16_t count() const override { return ri.npoints; }
+    bool get(uint16_t i, nav::RoutePoint &out) const override { return i < ri.npoints && unpackPoint(ri.pts + (size_t)i * kPointBytes, out); }
+};
+
 // ---- persistence of the whole navigation state ----
-size_t saveState(const WaypointStore &s, const nav::Engine &e, uint8_t *out, size_t cap); // 0 = does not fit
-bool loadState(WaypointStore &s, nav::Engine &e, const uint8_t *in, size_t n);
+struct Sink {
+    virtual bool write(const uint8_t *d, size_t n) = 0;
+    virtual ~Sink() {}
+};
+bool saveState(Sink &out, const WaypointStore &s, const RouteStore &r, const nav::Engine &e);
+size_t stateSize(const WaypointStore &s, const RouteStore &r, const nav::Engine &e);
+// Applies a saved state. The route index points into `in`, which must stay valid (flash).
+bool loadState(WaypointStore &s, RouteStore &r, nav::Engine &e, const uint8_t *in, size_t n);
+// Only re-points the route index into a newer copy of the same state.
+bool reattachRoutes(RouteStore &r, const uint8_t *in, size_t n);
 
 // ---- nav state record (40 bytes) ----
 constexpr size_t kNavStateLen = 40;
@@ -135,6 +219,7 @@ struct Caps {
     const char *model = "device";
     const char *fw = "0";
     uint32_t (*freeBytes)() = nullptr;
+    uint32_t storeCapacity = 0; // bytes of the persisted state, 0 = unlimited (tests)
 };
 
 class Server {
@@ -143,12 +228,20 @@ public:
     static constexpr uint8_t kChannels = 2;
     static constexpr uint8_t kAll = 0xFF;
 
-    Server(WaypointStore &s, nav::Engine &e, const Caps &c, Emit emit, void *ctx) : store_(s), eng_(e), caps_(c), emit_(emit), ctx_(ctx) {}
+    typedef bool (*PersistFn)(void *ctx); // write the state now (route changes are committed before the answer)
+    Server(WaypointStore &s, RouteStore &r, nav::Engine &e, const Caps &c, Emit emit, void *ctx)
+        : store_(s), routes_(r), eng_(e), caps_(c), emit_(emit), ctx_(ctx) {}
+    void setPersist(PersistFn fn, void *ctx) { persist_ = fn; persistCtx_ = ctx; }
 
     void handle(uint8_t channel, const Frame &f, uint32_t nowMs);  // process one request, answer on `channel`
     void tick(uint32_t nowMs);                                      // 1 Hz NAV_STATE to the channels that asked
     void onEvent(const nav::Event &e);                              // forward an engine event to the channels that asked
-    void channelClosed(uint8_t channel) { if (channel < kChannels) mask_[channel] = 0; }
+    void channelClosed(uint8_t channel)
+    {
+        if (channel >= kChannels) return;
+        mask_[channel] = 0;
+        if (routes_.staging() && routes_.owner() == channel) routes_.abort();
+    }
     bool takeDirty() { bool d = dirty_; dirty_ = false; return d; } // state changed: persist it
     void markDirty() { dirty_ = true; }
 
@@ -159,13 +252,24 @@ private:
     void wpPut(uint8_t ch, const Frame &f);
     void wpDel(uint8_t ch, const Frame &f);
     void wpList(uint8_t ch, const Frame &f);
+    void rtBegin(uint8_t ch, const Frame &f);
+    void rtPoints(uint8_t ch, const Frame &f);
+    void rtEnd(uint8_t ch, const Frame &f);
+    void rtDel(uint8_t ch, const Frame &f);
+    void rtList(uint8_t ch, const Frame &f);
+    void rtGet(uint8_t ch, const Frame &f);
+    void navRoute(uint8_t ch, const Frame &f, uint32_t now);
+    void storeChanged();
     void navGoto(uint8_t ch, const Frame &f, uint32_t now);
     void navCtrl(uint8_t ch, const Frame &f, uint32_t now);
     void cfgSet(uint8_t ch, const Frame &f);
     void cfgGet(uint8_t ch, const Frame &f);
 
     WaypointStore &store_;
+    RouteStore &routes_;
     nav::Engine &eng_;
+    PersistFn persist_ = nullptr;
+    void *persistCtx_ = nullptr;
     Caps caps_;
     Emit emit_;
     void *ctx_;

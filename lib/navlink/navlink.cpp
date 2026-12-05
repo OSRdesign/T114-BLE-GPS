@@ -15,6 +15,16 @@ uint16_t crc16(const uint8_t *d, size_t n, uint16_t crc)
     return crc;
 }
 
+uint32_t crc32(const uint8_t *d, size_t n, uint32_t crc)
+{
+    uint32_t c = ~crc;
+    for (size_t i = 0; i < n; i++) {
+        c ^= d[i];
+        for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1)));
+    }
+    return ~c;
+}
+
 size_t cobsEncode(const uint8_t *in, size_t n, uint8_t *out)
 {
     size_t w = 1, codeIdx = 0;
@@ -228,50 +238,219 @@ void WaypointStore::clear()
 }
 
 // ---------------------------------------------------------------------------
-// persistence: 'N' 'L' 1, rev, waypoints, config, navigation target
+// route points and the route store
 
-static const uint8_t kMagic0 = 'N', kMagic1 = 'L', kStateVersion = 1;
-
-size_t saveState(const WaypointStore &s, const nav::Engine &e, uint8_t *out, size_t cap)
+Status readRoutePoint(Reader &r, nav::RoutePoint &p)
 {
-    Writer w(out, cap);
-    w.u8(kMagic0);
-    w.u8(kMagic1);
-    w.u8(kStateVersion);
-    w.u32(s.rev());
-    w.u8((uint8_t)s.count());
-    for (size_t i = 0; i < s.count(); i++) writeWaypoint(w, *s.at(i));
-    const nav::Config &c = e.config();
-    w.u16(c.radiusM);
-    w.u16(c.corridorM);
-    for (int i = 0; i < 3; i++) w.u16(c.alertM[i]);
-    w.u8(c.autoAdvance);
-    w.u16(c.minHeadingKmh10);
-    const nav::State &st = e.state();
-    bool goto_ = st.active && st.mode == nav::MODE_GOTO;
-    w.u8(goto_ ? 1 : 0);
-    w.u8(st.paused ? 1 : 0);
-    w.i32((int32_t)(st.targetLat * 1e7 + (st.targetLat < 0 ? -0.5 : 0.5)));
-    w.i32((int32_t)(st.targetLon * 1e7 + (st.targetLon < 0 ? -0.5 : 0.5)));
-    w.u16(st.radiusM);
-    w.str(st.name);
-    return w.ok ? w.n : 0;
+    p.lat = r.i32();
+    p.lon = r.i32();
+    p.flags = r.u8();
+    char label[kMaxLabel + 1] = "";
+    r.str(label, kMaxLabel);
+    if (!r.ok) return S_MALFORMED;
+    if (r.badText || p.lat < -900000000 || p.lat > 900000000 || p.lon < -1800000000 || p.lon > 1800000000) return S_BAD_PARAM;
+    strncpy(p.label, label, kMaxLabel);
+    p.label[kMaxLabel] = 0;
+    return S_OK;
 }
 
-bool loadState(WaypointStore &s, nav::Engine &e, const uint8_t *in, size_t n)
+void writeRoutePoint(Writer &w, const nav::RoutePoint &p)
 {
-    for (int pass = 0; pass < 2; pass++) { // pass 0 validates, pass 1 applies
+    w.i32(p.lat);
+    w.i32(p.lon);
+    w.u8(p.flags);
+    w.str(p.label);
+}
+
+void packPoint(const nav::RoutePoint &p, uint8_t *rec)
+{
+    Writer w(rec, kPointBytes);
+    w.i32(p.lat);
+    w.i32(p.lon);
+    w.u8(p.flags);
+    bool end = false;
+    for (size_t i = 0; i < kMaxLabel; i++) {
+        uint8_t c = end ? 0 : (uint8_t)p.label[i];
+        if (!c) end = true;
+        w.u8(c);
+    }
+}
+
+bool unpackPoint(const uint8_t *rec, nav::RoutePoint &p)
+{
+    Reader r(rec, kPointBytes);
+    p.lat = r.i32();
+    p.lon = r.i32();
+    p.flags = r.u8();
+    for (size_t i = 0; i < kMaxLabel; i++) p.label[i] = (char)r.u8();
+    p.label[kMaxLabel] = 0;
+    if (p.lat < -900000000 || p.lat > 900000000 || p.lon < -1800000000 || p.lon > 1800000000) return false;
+    return validUtf8Text(p.label);
+}
+
+const RouteInfo *RouteStore::find(uint32_t id) const
+{
+    for (size_t i = 0; i < n_; i++)
+        if (rt_[i].id == id) return &rt_[i];
+    return nullptr;
+}
+
+size_t RouteStore::del(uint32_t id)
+{
+    for (size_t i = 0; i < n_; i++) {
+        if (rt_[i].id != id) continue;
+        for (size_t k = i + 1; k < n_; k++) rt_[k - 1] = rt_[k];
+        n_--;
+        return 1;
+    }
+    return 0;
+}
+
+void RouteStore::clear()
+{
+    n_ = 0;
+}
+
+void RouteStore::begin(uint8_t owner, const RouteInfo &hdr)
+{
+    stage_ = hdr;
+    stage_.pts = stagedBuf_;
+    staging_ = true;
+    owner_ = owner;
+    next_ = 0;
+    crc_ = 0;
+}
+
+bool RouteStore::append(const uint8_t *recs, uint16_t count)
+{
+    if (!staging_ || next_ + count > stage_.npoints) return false;
+    memcpy(stagedBuf_ + (size_t)next_ * kPointBytes, recs, (size_t)count * kPointBytes);
+    next_ = (uint16_t)(next_ + count);
+    return true;
+}
+
+bool RouteStore::commitStaged(uint32_t lengthM)
+{
+    if (!staging_ || next_ != stage_.npoints) return false;
+    haveReplaced_ = false;
+    size_t at = n_;
+    for (size_t i = 0; i < n_; i++)
+        if (rt_[i].id == stage_.id) { replaced_ = rt_[i]; replacedAt_ = i; haveReplaced_ = true; at = i; break; }
+    if (at == n_) {
+        if (n_ >= NAVLINK_MAX_RT) return false;
+        n_++;
+    }
+    rt_[at] = stage_;
+    rt_[at].lengthM = lengthM;
+    staging_ = false;
+    return true;
+}
+
+void RouteStore::rollbackStaged()
+{
+    if (haveReplaced_) {
+        rt_[replacedAt_] = replaced_;
+    } else {
+        del(stage_.id);
+    }
+    haveReplaced_ = false;
+}
+
+bool RouteStore::attach(const uint8_t *section, size_t len)
+{
+    return parseState(section, len, nullptr, this, nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// persistence: 'N' 'L' version, rev, waypoints, config, navigation target, routes
+// version 1 ended after the target (goto only); version 2 adds the route fields and the routes.
+
+static const uint8_t kMagic0 = 'N', kMagic1 = 'L', kStateVersion = 2;
+
+static bool put(Sink &s, Writer &w) { return s.write(w.p, w.n) && w.ok; }
+
+bool saveState(Sink &out, const WaypointStore &s, const RouteStore &rs, const nav::Engine &e)
+{
+    uint8_t tmp[96];
+    {
+        Writer w(tmp, sizeof tmp);
+        w.u8(kMagic0);
+        w.u8(kMagic1);
+        w.u8(kStateVersion);
+        w.u32(s.rev());
+        w.u8((uint8_t)s.count());
+        if (!put(out, w)) return false;
+    }
+    for (size_t i = 0; i < s.count(); i++) {
+        Writer w(tmp, sizeof tmp);
+        writeWaypoint(w, *s.at(i));
+        if (!put(out, w)) return false;
+    }
+    const nav::State &st = e.state();
+    {
+        Writer w(tmp, sizeof tmp);
+        const nav::Config &c = e.config();
+        w.u16(c.radiusM);
+        w.u16(c.corridorM);
+        for (int i = 0; i < 3; i++) w.u16(c.alertM[i]);
+        w.u8(c.autoAdvance);
+        w.u16(c.minHeadingKmh10);
+        w.u8(st.active ? (uint8_t)st.mode : 0);
+        w.u8(st.paused ? 1 : 0);
+        w.i32((int32_t)(st.targetLat * 1e7 + (st.targetLat < 0 ? -0.5 : 0.5)));
+        w.i32((int32_t)(st.targetLon * 1e7 + (st.targetLon < 0 ? -0.5 : 0.5)));
+        w.u16(st.radiusM);
+        w.str(st.name);
+        w.u32(st.routeId);
+        w.u16(st.leg);
+        w.u8(st.reversed ? 1 : 0);
+        w.u8((uint8_t)rs.count());
+        if (!put(out, w)) return false;
+    }
+    for (size_t i = 0; i < rs.count(); i++) {
+        const RouteInfo &ri = *rs.at(i);
+        Writer w(tmp, sizeof tmp);
+        w.u32(ri.id);
+        w.u8(ri.flags);
+        w.u16(ri.corridor);
+        w.u16(ri.npoints);
+        w.u32(ri.lengthM);
+        w.str(ri.name);
+        if (!put(out, w)) return false;
+        if (!out.write(ri.pts, (size_t)ri.npoints * kPointBytes)) return false; // straight from where it lives
+    }
+    return true;
+}
+
+struct CountSink : Sink {
+    size_t n = 0;
+    bool write(const uint8_t *, size_t len) override { n += len; return true; }
+};
+
+size_t stateSize(const WaypointStore &s, const RouteStore &r, const nav::Engine &e)
+{
+    CountSink c;
+    saveState(c, s, r, e);
+    return c.n;
+}
+
+// Pass 0 validates the whole image, pass 1 applies it; nothing is touched if pass 0 fails.
+bool parseState(const uint8_t *in, size_t n, WaypointStore *s, RouteStore *rs, nav::Engine *e)
+{
+    for (int pass = 0; pass < 2; pass++) {
         bool apply = pass == 1;
         Reader r(in, n);
-        if (r.u8() != kMagic0 || r.u8() != kMagic1 || r.u8() != kStateVersion) return false;
+        if (r.u8() != kMagic0 || r.u8() != kMagic1) return false;
+        uint8_t ver = r.u8();
+        if (ver != 1 && ver != 2) return false;
         uint32_t rev = r.u32();
         uint8_t cnt = r.u8();
         if (cnt > NAVLINK_MAX_WP) return false;
-        if (apply) s.clear();
+        if (apply && s) s->clear();
         for (uint8_t i = 0; i < cnt; i++) {
             Waypoint w;
             if (readWaypoint(r, w) != S_OK) return false;
-            if (apply) s.put(w);
+            if (apply && s) s->put(w);
         }
         nav::Config c;
         c.radiusM = r.u16();
@@ -279,19 +458,69 @@ bool loadState(WaypointStore &s, nav::Engine &e, const uint8_t *in, size_t n)
         for (int i = 0; i < 3; i++) c.alertM[i] = r.u16();
         c.autoAdvance = r.u8();
         c.minHeadingKmh10 = r.u16();
-        uint8_t active = r.u8(), paused = r.u8();
+        uint8_t mode = r.u8(), paused = r.u8();
         int32_t lat = r.i32(), lon = r.i32();
         uint16_t radius = r.u16();
         char name[25];
         r.str(name, 24);
-        if (!r.ok || r.badText || active > 1 || paused > 1 || lat < -900000000 || lat > 900000000 || lon < -1800000000 || lon > 1800000000) return false;
+        uint32_t routeId = 0;
+        uint16_t leg = 0;
+        uint8_t reversed = 0, rcount = 0;
+        if (ver >= 2) {
+            routeId = r.u32();
+            leg = r.u16();
+            reversed = r.u8();
+            rcount = r.u8();
+        }
+        if (!r.ok || r.badText || mode > 2 || paused > 1 || reversed > 1 || lat < -900000000 || lat > 900000000 || lon < -1800000000 || lon > 1800000000) return false;
+        if (rcount > NAVLINK_MAX_RT) return false;
+        if (apply && rs) rs->n_ = 0;
+        for (uint8_t i = 0; i < rcount; i++) {
+            RouteInfo ri;
+            ri.id = r.u32();
+            ri.flags = r.u8();
+            ri.corridor = r.u16();
+            ri.npoints = r.u16();
+            ri.lengthM = r.u32();
+            r.str(ri.name, 24);
+            if (!r.ok || r.badText || ri.npoints < 1 || ri.npoints > NAV_MAX_ROUTE_PTS) return false;
+            size_t bytes = (size_t)ri.npoints * kPointBytes;
+            if (r.left() < bytes) return false;
+            ri.pts = in + r.i;
+            if (!apply) {
+                for (uint16_t k = 0; k < ri.npoints; k++) {
+                    nav::RoutePoint p;
+                    if (!unpackPoint(ri.pts + (size_t)k * kPointBytes, p)) return false;
+                }
+            } else if (rs) {
+                rs->rt_[rs->n_++] = ri;
+            }
+            r.i += bytes;
+        }
         if (apply) {
-            s.setRev(rev);
-            e.setConfig(c);
-            if (active) e.restoreGoto(lat / 1e7, lon / 1e7, name, radius, paused != 0);
+            if (s) s->setRev(rev);
+            if (e) {
+                e->setConfig(c);
+                // after a reboot navigation always comes back paused: one press continues
+                if (mode == nav::MODE_GOTO) e->restoreGoto(lat / 1e7, lon / 1e7, name, radius, true);
+                else if (mode == nav::MODE_ROUTE && rs) {
+                    const RouteInfo *ri = rs->find(routeId);
+                    if (ri) e->restoreRoute(ri->id, ri->name, ri->corridor, (ri->flags & 1) != 0, StoredPoints(*ri), reversed != 0, leg);
+                }
+            }
         }
     }
     return true;
+}
+
+bool loadState(WaypointStore &s, RouteStore &r, nav::Engine &e, const uint8_t *in, size_t n)
+{
+    return parseState(in, n, &s, &r, &e);
+}
+
+bool reattachRoutes(RouteStore &r, const uint8_t *in, size_t n)
+{
+    return parseState(in, n, nullptr, &r, nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -354,7 +583,7 @@ void Server::hello(uint8_t ch, const Frame &f)
     w.u16(caps_.maxRt);
     w.u16(caps_.maxPts);
     w.u16((uint16_t)store_.count());
-    w.u16(0);
+    w.u16((uint16_t)routes_.count());
     w.u32(store_.rev());
     w.u32(caps_.freeBytes ? caps_.freeBytes() : 0);
     w.bytes(caps_.deviceId, 8);
@@ -387,10 +616,7 @@ void Server::wpPut(uint8_t ch, const Frame &f)
     dirty_ = true;
     uint8_t body[1] = {count};
     reply(ch, f.type, f.seq, S_OK, body, 1);
-    nav::Event ev;
-    ev.code = nav::EV_STORE_CHANGED;
-    ev.value = (int32_t)store_.rev();
-    onEvent(ev);
+    storeChanged();
 }
 
 void Server::wpDel(uint8_t ch, const Frame &f)
@@ -406,15 +632,20 @@ void Server::wpDel(uint8_t ch, const Frame &f)
         if (r.left() < (size_t)count * 4) { reply(ch, f.type, f.seq, S_MALFORMED); return; }
         for (uint8_t i = 0; i < count; i++) deleted += store_.del(r.u32());
     }
-    if (deleted) {
-        dirty_ = true;
-        nav::Event ev;
-        ev.code = nav::EV_STORE_CHANGED;
-        ev.value = (int32_t)store_.rev();
-        onEvent(ev);
-    }
     uint8_t body[2] = {(uint8_t)(deleted & 0xFF), (uint8_t)(deleted >> 8)};
     reply(ch, f.type, f.seq, S_OK, body, 2);
+    if (deleted) {
+        dirty_ = true;
+        storeChanged();
+    }
+}
+
+void Server::storeChanged()
+{
+    nav::Event ev;
+    ev.code = nav::EV_STORE_CHANGED;
+    ev.value = (int32_t)store_.rev();
+    onEvent(ev);
 }
 
 void Server::wpList(uint8_t ch, const Frame &f)
@@ -477,10 +708,255 @@ void Server::navCtrl(uint8_t ch, const Frame &f, uint32_t now)
     case 0: eng_.stop(now); dirty_ = true; break;
     case 1: if (eng_.pause()) dirty_ = true; else st = S_BAD_STATE; break;
     case 2: if (eng_.resume(now)) dirty_ = true; else st = S_BAD_STATE; break;
-    case 3: case 4: case 5: st = S_BAD_STATE; break; // next / previous / restart: routes only
+    case 3: if (eng_.next(now)) dirty_ = true; else st = S_BAD_STATE; break;     // next / previous / restart / reverse: routes only
+    case 4: if (eng_.previous(now)) dirty_ = true; else st = S_BAD_STATE; break;
+    case 5: if (eng_.restart(now)) dirty_ = true; else st = S_BAD_STATE; break;
+    case 6: if (eng_.reverseRoute(now)) dirty_ = true; else st = S_BAD_STATE; break;
     default: st = S_BAD_PARAM; break;
     }
     reply(ch, f.type, f.seq, st);
+}
+
+// ---------------------------------------------------------------------------
+// routes
+
+static constexpr uint32_t kRouteOverheadBytes = 40; // header of a route in the persisted state, worst case
+
+static uint32_t routeLength(const uint8_t *pts, uint16_t n, bool loop, bool &legTooLong)
+{
+    double total = 0;
+    legTooLong = false;
+    nav::RoutePoint a, b, first;
+    for (uint16_t i = 0; i < n; i++) {
+        unpackPoint(pts + (size_t)i * kPointBytes, b);
+        if (i == 0) first = b;
+        else {
+            double d = nav::distanceM(a.lat / 1e7, a.lon / 1e7, b.lat / 1e7, b.lon / 1e7);
+            if (d > 200000.0) legTooLong = true;
+            total += d;
+        }
+        a = b;
+    }
+    if (loop && n > 1) total += nav::distanceM(a.lat / 1e7, a.lon / 1e7, first.lat / 1e7, first.lon / 1e7);
+    return total > 4e9 ? 0xFFFFFFFFu : (uint32_t)(total + 0.5);
+}
+
+void Server::rtBegin(uint8_t ch, const Frame &f)
+{
+    if (routes_.staging() && routes_.owner() != ch) { reply(ch, f.type, f.seq, S_BUSY); return; }
+    Reader r(f.payload, f.len);
+    RouteInfo h;
+    h.id = r.u32();
+    h.flags = r.u8();
+    h.corridor = r.u16();
+    h.npoints = r.u16();
+    uint32_t hostLength = r.u32();
+    (void)hostLength; // the device computes it
+    r.str(h.name, 24);
+    if (!r.ok) { reply(ch, f.type, f.seq, S_MALFORMED); return; }
+    if (r.badText || !h.name[0] || (h.flags & ~1) || (h.corridor && (h.corridor < 5 || h.corridor > 5000)) || h.npoints < 2) {
+        reply(ch, f.type, f.seq, S_BAD_PARAM);
+        return;
+    }
+    if (h.npoints > caps_.maxPts) { reply(ch, f.type, f.seq, S_FULL); return; }
+    const RouteInfo *old = routes_.find(h.id);
+    if (!old && routes_.count() >= caps_.maxRt) { reply(ch, f.type, f.seq, S_FULL); return; }
+    if (caps_.storeCapacity) {
+        size_t now = stateSize(store_, routes_, eng_);
+        size_t gain = (size_t)h.npoints * kPointBytes + kRouteOverheadBytes;
+        size_t loss = old ? (size_t)old->npoints * kPointBytes + kRouteOverheadBytes : 0;
+        if (now + gain - loss > caps_.storeCapacity) { reply(ch, f.type, f.seq, S_FULL); return; }
+    }
+    routes_.begin(ch, h);
+    reply(ch, f.type, f.seq, S_OK);
+}
+
+void Server::rtPoints(uint8_t ch, const Frame &f)
+{
+    if (!routes_.staging()) { reply(ch, f.type, f.seq, S_BAD_STATE); return; }
+    if (routes_.owner() != ch) { reply(ch, f.type, f.seq, S_BUSY); return; }
+    Reader r(f.payload, f.len);
+    uint16_t start = r.u16();
+    uint8_t count = r.u8();
+    if (!r.ok || count == 0 || count > 24) { reply(ch, f.type, f.seq, S_MALFORMED); return; }
+    uint8_t recs[24 * kPointBytes];
+    uint16_t wireOff[25];
+    for (uint8_t i = 0; i < count; i++) {
+        wireOff[i] = (uint16_t)r.i;
+        nav::RoutePoint p;
+        Status st = readRoutePoint(r, p);
+        if (st != S_OK) { reply(ch, f.type, f.seq, st); return; }
+        packPoint(p, recs + (size_t)i * kPointBytes);
+    }
+    wireOff[count] = (uint16_t)r.i;
+    uint16_t next = routes_.nextExpected();
+    uint8_t body[2] = {(uint8_t)(next & 0xFF), (uint8_t)(next >> 8)};
+    if ((uint32_t)start + count > routes_.stagedInfo().npoints) { reply(ch, f.type, f.seq, S_BAD_PARAM, body, 2); return; }
+    if (start > next) { reply(ch, f.type, f.seq, S_BAD_STATE, body, 2); return; }
+    uint16_t skip = (uint16_t)(next - start); // points of this chunk that are already held
+    if (skip < count) {
+        routes_.crcRef() = crc32(f.payload + wireOff[skip], wireOff[count] - wireOff[skip], routes_.crcRef());
+        routes_.append(recs + (size_t)skip * kPointBytes, (uint16_t)(count - skip));
+        next = routes_.nextExpected();
+        body[0] = (uint8_t)(next & 0xFF);
+        body[1] = (uint8_t)(next >> 8);
+    }
+    reply(ch, f.type, f.seq, S_OK, body, 2);
+}
+
+void Server::rtEnd(uint8_t ch, const Frame &f)
+{
+    if (!routes_.staging()) { reply(ch, f.type, f.seq, S_BAD_STATE); return; }
+    if (routes_.owner() != ch) { reply(ch, f.type, f.seq, S_BUSY); return; }
+    Reader r(f.payload, f.len);
+    uint32_t crc = r.u32();
+    if (!r.ok) { reply(ch, f.type, f.seq, S_MALFORMED); return; }
+    if (routes_.nextExpected() != routes_.stagedInfo().npoints) { reply(ch, f.type, f.seq, S_BAD_STATE); return; }
+    if (crc != routes_.stagedCrc()) { routes_.abort(); reply(ch, f.type, f.seq, S_CRC_MISMATCH); return; }
+    bool tooLong;
+    const RouteInfo &h = routes_.stagedInfo();
+    uint32_t len = routeLength(h.pts, h.npoints, (h.flags & 1) != 0, tooLong);
+    if (tooLong) { routes_.abort(); reply(ch, f.type, f.seq, S_BAD_PARAM); return; }
+    if (!routes_.commitStaged(len)) { routes_.abort(); reply(ch, f.type, f.seq, S_FULL); return; }
+    if (caps_.storeCapacity && stateSize(store_, routes_, eng_) > caps_.storeCapacity) {
+        routes_.rollbackStaged();
+        reply(ch, f.type, f.seq, S_FULL);
+        return;
+    }
+    store_.setRev(store_.rev() + 1);
+    if (persist_ && !persist_(persistCtx_)) { // the old copy stays valid; the staged one is dropped
+        routes_.rollbackStaged();
+        store_.setRev(store_.rev() - 1);
+        reply(ch, f.type, f.seq, S_INTERNAL);
+        return;
+    }
+    uint8_t b[8];
+    Writer w(b, sizeof b);
+    w.u32(len);
+    w.u32(store_.rev());
+    reply(ch, f.type, f.seq, S_OK, b, w.n);
+    storeChanged();
+}
+
+void Server::rtDel(uint8_t ch, const Frame &f)
+{
+    Reader r(f.payload, f.len);
+    uint8_t mode = r.u8(), count = r.u8();
+    if (!r.ok || mode > 1) { reply(ch, f.type, f.seq, r.ok ? S_BAD_PARAM : S_MALFORMED); return; }
+    if (mode == 0 && r.left() < (size_t)count * 4) { reply(ch, f.type, f.seq, S_MALFORMED); return; }
+    RouteStore::IndexBackup undo; // a failed save puts the index back
+    routes_.backup(undo);
+    size_t before = routes_.count(), deleted = 0;
+    if (mode == 1) {
+        deleted = before;
+        routes_.clear();
+    } else {
+        for (uint8_t i = 0; i < count; i++) deleted += routes_.del(r.u32());
+    }
+    if (deleted) {
+        store_.setRev(store_.rev() + 1);
+        if (persist_ && !persist_(persistCtx_)) {
+            routes_.restore(undo);
+            store_.setRev(store_.rev() - 1);
+            reply(ch, f.type, f.seq, S_INTERNAL);
+            return;
+        }
+        // the route being followed goes with it
+        const nav::State &st = eng_.state();
+        if (st.active && st.mode == nav::MODE_ROUTE && !routes_.find(st.routeId)) {
+            eng_.stop(0);
+            nav::Event e;
+            while (eng_.popEvent(e)) onEvent(e);
+        }
+        dirty_ = true;
+    }
+    uint8_t body[2] = {(uint8_t)(deleted & 0xFF), (uint8_t)(deleted >> 8)};
+    reply(ch, f.type, f.seq, S_OK, body, 2);
+    if (deleted) storeChanged();
+}
+
+static void writeRouteEntry(Writer &w, const RouteInfo &ri)
+{
+    w.u32(ri.id);
+    w.u8(ri.flags);
+    w.u16(ri.corridor);
+    w.u16(ri.npoints);
+    w.u32(ri.lengthM);
+    w.str(ri.name);
+}
+
+void Server::rtList(uint8_t ch, const Frame &f)
+{
+    Reader r(f.payload, f.len);
+    uint16_t start = r.u16();
+    uint8_t maxN = r.u8();
+    if (!r.ok) { reply(ch, f.type, f.seq, S_MALFORMED); return; }
+    if (!maxN) maxN = 255;
+    uint8_t b[kMaxPayload - 1];
+    Writer w(b, sizeof b);
+    w.u16((uint16_t)routes_.count());
+    w.u8(0);
+    uint8_t cnt = 0;
+    for (size_t i = start; i < routes_.count() && cnt < maxN; i++) {
+        uint8_t tmp[48];
+        Writer rec(tmp, sizeof tmp);
+        writeRouteEntry(rec, *routes_.at(i));
+        if (w.n + rec.n > sizeof b) break;
+        w.bytes(tmp, rec.n);
+        cnt++;
+    }
+    b[2] = cnt;
+    reply(ch, f.type, f.seq, S_OK, b, w.n);
+}
+
+void Server::rtGet(uint8_t ch, const Frame &f)
+{
+    Reader r(f.payload, f.len);
+    uint32_t id = r.u32();
+    uint16_t start = r.u16();
+    uint8_t maxN = r.u8();
+    if (!r.ok) { reply(ch, f.type, f.seq, S_MALFORMED); return; }
+    const RouteInfo *ri = routes_.find(id);
+    if (!ri) { reply(ch, f.type, f.seq, S_NOT_FOUND); return; }
+    if (!maxN) maxN = 255;
+    uint8_t b[kMaxPayload - 1];
+    Writer w(b, sizeof b);
+    w.u16(ri->npoints);
+    w.u16(start);
+    w.u8(0);
+    uint8_t cnt = 0;
+    for (size_t i = start; i < ri->npoints && cnt < maxN; i++) {
+        nav::RoutePoint p;
+        if (!unpackPoint(ri->pts + i * kPointBytes, p)) break;
+        uint8_t tmp[32];
+        Writer rec(tmp, sizeof tmp);
+        writeRoutePoint(rec, p);
+        if (w.n + rec.n > sizeof b) break;
+        w.bytes(tmp, rec.n);
+        cnt++;
+    }
+    b[4] = cnt;
+    reply(ch, f.type, f.seq, S_OK, b, w.n);
+}
+
+void Server::navRoute(uint8_t ch, const Frame &f, uint32_t now)
+{
+    Reader r(f.payload, f.len);
+    uint32_t id = r.u32();
+    uint8_t reverse = r.u8(), mode = r.u8();
+    uint16_t idx = r.u16();
+    if (!r.ok) { reply(ch, f.type, f.seq, S_MALFORMED); return; }
+    const RouteInfo *ri = routes_.find(id);
+    if (!ri) { reply(ch, f.type, f.seq, S_NOT_FOUND); return; }
+    uint16_t legs = (uint16_t)(ri->npoints + ((ri->flags & 1) ? 1 : 0));
+    if (reverse > 1 || mode > 2 || (mode == 2 && idx >= legs)) { reply(ch, f.type, f.seq, S_BAD_PARAM); return; }
+    if (!eng_.startRoute(ri->id, ri->name, ri->corridor, (ri->flags & 1) != 0, StoredPoints(*ri), reverse != 0, mode, idx, now)) {
+        reply(ch, f.type, f.seq, S_INTERNAL);
+        return;
+    }
+    dirty_ = true;
+    uint8_t b[2] = {(uint8_t)(eng_.state().leg & 0xFF), (uint8_t)(eng_.state().leg >> 8)};
+    reply(ch, f.type, f.seq, S_OK, b, 2);
 }
 
 static bool cfgValue(uint16_t key, int32_t v, nav::Config &c)
@@ -561,6 +1037,18 @@ void Server::handle(uint8_t ch, const Frame &f, uint32_t now)
     case T_WP_LIST: wpList(ch, f); break;
     case T_NAV_GOTO: navGoto(ch, f, now); break;
     case T_NAV_CTRL: navCtrl(ch, f, now); break;
+    case T_NAV_ROUTE: navRoute(ch, f, now); break;
+    case T_RT_BEGIN: rtBegin(ch, f); break;
+    case T_RT_POINTS: rtPoints(ch, f); break;
+    case T_RT_END: rtEnd(ch, f); break;
+    case T_RT_ABORT:
+        if (routes_.staging() && routes_.owner() != ch) { reply(ch, f.type, f.seq, S_BUSY); break; }
+        routes_.abort();
+        reply(ch, f.type, f.seq, S_OK);
+        break;
+    case T_RT_DEL: rtDel(ch, f); break;
+    case T_RT_LIST: rtList(ch, f); break;
+    case T_RT_GET: rtGet(ch, f); break;
     case T_NAV_STATE_GET: {
         uint8_t b[kNavStateLen];
         size_t n = encodeNavState(eng_.state(), b, sizeof b);
@@ -569,7 +1057,7 @@ void Server::handle(uint8_t ch, const Frame &f, uint32_t now)
     }
     case T_CFG_SET: cfgSet(ch, f); break;
     case T_CFG_GET: cfgGet(ch, f); break;
-    default: reply(ch, f.type, f.seq, S_UNKNOWN_TYPE); break; // routes (0.5), track log, device-to-host types
+    default: reply(ch, f.type, f.seq, S_UNKNOWN_TYPE); break; // track log, device-to-host types
     }
 }
 

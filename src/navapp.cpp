@@ -9,6 +9,13 @@ using namespace Adafruit_LittleFS_Namespace;
 NavApp g_nav;
 
 static FlashStore g_flash;
+static navlink::RouteStore g_routes;
+
+struct FlashSink : navlink::Sink {
+    bool write(const uint8_t *d, size_t n) override { return g_flash.append(d, n); }
+};
+
+static bool persistThunk(void *) { return g_nav.persist(); }
 static const char *NAV_FILE = "/nav"; // v0.4 location, read once to migrate
 static const char *NAV_TMP = "/nav.tmp";
 static const uint32_t USB_IDLE_MS = 30000; // frames go to USB only while the host keeps talking
@@ -22,9 +29,8 @@ static uint32_t freeBytesThunk() { return g_nav.freeBytes(); }
 
 uint32_t NavApp::freeBytes() const
 {
-    size_t used = 0;
-    g_flash.data(used);
-    return FlashStore::capacity() - (uint32_t)used;
+    size_t used = navlink::stateSize(_store, g_routes, _engine);
+    return used >= FlashStore::capacity() ? 0 : FlashStore::capacity() - (uint32_t)used;
 }
 
 void NavApp::emit(uint8_t channel, const uint8_t *frame, size_t len)
@@ -41,12 +47,17 @@ void NavApp::begin(Links &links)
     caps.model = "T114";
     caps.fw = FW_VERSION;
     caps.freeBytes = freeBytesThunk;
+    caps.maxRt = NAVLINK_MAX_RT;
+    caps.maxPts = NAV_MAX_ROUTE_PTS;
+    caps.features |= navlink::F_ROUTES;
+    caps.storeCapacity = FlashStore::capacity();
     uint32_t id0 = NRF_FICR->DEVICEID[0], id1 = NRF_FICR->DEVICEID[1];
     for (int i = 0; i < 4; i++) {
         caps.deviceId[i] = (id0 >> (8 * i)) & 0xFF;
         caps.deviceId[4 + i] = (id1 >> (8 * i)) & 0xFF;
     }
-    _server = new navlink::Server(_store, _engine, caps, emitThunk, this);
+    _server = new navlink::Server(_store, g_routes, _engine, caps, emitThunk, this);
+    _server->setPersist(persistThunk, nullptr);
     g_flash.begin();
     load();
 }
@@ -55,7 +66,7 @@ void NavApp::load()
 {
     size_t len = 0;
     const uint8_t *p = g_flash.data(len);
-    if (p && navlink::loadState(_store, _engine, p, len)) return;
+    if (p && navlink::loadState(_store, g_routes, _engine, p, len)) return;
     // nothing in the dedicated store yet: take over what v0.4 kept in the LittleFS, and move it
     File f(InternalFS);
     bool ok = f.open(NAV_FILE, FILE_O_READ);
@@ -64,19 +75,25 @@ void NavApp::load()
     static uint8_t buf[2048];
     size_t n = f.read(buf, sizeof buf);
     f.close();
-    if (navlink::loadState(_store, _engine, buf, n)) {
-        save();
+    if (navlink::loadState(_store, g_routes, _engine, buf, n)) {
+        saveNow();
         InternalFS.remove(NAV_FILE);
         InternalFS.remove(NAV_TMP);
     }
 }
 
-void NavApp::save()
+bool NavApp::saveNow()
 {
-    static uint8_t buf[12288];
-    size_t n = navlink::saveState(_store, _engine, buf, sizeof buf);
-    if (!n) return;
-    g_flash.commit(buf, n);
+    if (!g_flash.beginWrite()) return false;
+    FlashSink sink;
+    if (!navlink::saveState(sink, _store, g_routes, _engine) || !g_flash.finishWrite()) {
+        g_flash.abortWrite();
+        return false;
+    }
+    // the routes now live in the new slot; the old one is erased by the next save
+    size_t len = 0;
+    const uint8_t *p = g_flash.data(len);
+    return p && navlink::reattachRoutes(g_routes, p, len);
 }
 
 bool NavApp::recentEvent(nav::Event &e, uint32_t maxAgeMs) const
@@ -98,6 +115,27 @@ bool NavApp::pauseNav()
 bool NavApp::resumeNav()
 {
     bool ok = _engine.resume(millis());
+    if (ok) _server->markDirty();
+    return ok;
+}
+
+bool NavApp::nextPoint()
+{
+    bool ok = _engine.next(millis());
+    if (ok) _server->markDirty();
+    return ok;
+}
+
+bool NavApp::previousPoint()
+{
+    bool ok = _engine.previous(millis());
+    if (ok) _server->markDirty();
+    return ok;
+}
+
+bool NavApp::reverseRoute()
+{
+    bool ok = _engine.reverseRoute(millis());
     if (ok) _server->markDirty();
     return ok;
 }
@@ -178,6 +216,6 @@ void NavApp::update(Gnss &gnss, Links &links)
     }
     if (_pending && now - _dirtyMs > 2000) {
         _pending = false;
-        save();
+        saveNow();
     }
 }

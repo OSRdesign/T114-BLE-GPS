@@ -4,9 +4,9 @@
 
 static const uint32_t MAGIC = 0x54534C4E; // "NLST"
 
-uint32_t crc32Bytes(const uint8_t *p, size_t n)
+uint32_t crc32Bytes(const uint8_t *p, size_t n, uint32_t crc)
 {
-    uint32_t c = 0xFFFFFFFFu;
+    uint32_t c = ~crc;
     while (n--) {
         c ^= *p++;
         for (int i = 0; i < 8; i++) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1)));
@@ -41,40 +41,76 @@ const uint8_t *FlashStore::data(size_t &len) const
     return (const uint8_t *)slotAddr(_cur) + kPage;
 }
 
-bool FlashStore::commit(const uint8_t *buf, size_t len)
+bool FlashStore::beginWrite()
 {
-    if (len > kPayloadMax) return false;
-    int target = _cur == 0 ? 1 : 0;
-    uint32_t base = slotAddr(target);
-    // erase what the new copy needs (header page and the payload pages), invalidating the old content of this slot
-    uint32_t pages = 1 + (len + kPage - 1) / kPage;
-    for (uint32_t i = 0; i < pages; i++)
-        if (!flash_nrf5x_erase(base + i * kPage)) return false;
-    // payload first, in whole words (the tail is padded with 0xFF)
-    size_t done = 0;
-    while (done < len) {
-        uint8_t chunk[256];
-        size_t n = len - done < sizeof chunk ? len - done : sizeof chunk;
-        memset(chunk, 0xFF, sizeof chunk);
-        memcpy(chunk, buf + done, n);
-        size_t w = (n + 3) & ~3u;
-        if (flash_nrf5x_write(base + kPage + done, chunk, w) != (int)w) { flash_nrf5x_flush(); return false; }
-        done += n;
+    _wTarget = _cur == 0 ? 1 : 0;
+    // erasing the header page first retires whatever was in this slot; the payload pages are erased as the write reaches them
+    if (!flash_nrf5x_erase(slotAddr(_wTarget))) return false;
+    _wLen = _wFill = 0;
+    _wCrc = 0;
+    _wPages = 1;
+    _writing = true;
+    return true;
+}
+
+bool FlashStore::flushChunk()
+{
+    if (!_wFill) return true;
+    uint32_t base = slotAddr(_wTarget) + kPage + (_wLen - _wFill);
+    uint32_t page = (_wLen - _wFill) / kPage + 1;
+    while (_wPages <= page) { // first touch of a payload page
+        if (!flash_nrf5x_erase(slotAddr(_wTarget) + _wPages * kPage)) return false;
+        _wPages++;
     }
+    size_t w = (_wFill + 3) & ~3u;
+    memset(_wBuf + _wFill, 0xFF, w - _wFill);
+    if (flash_nrf5x_write(base, _wBuf, w) != (int)w) return false;
+    _wFill = 0;
+    return true;
+}
+
+bool FlashStore::append(const uint8_t *buf, size_t len)
+{
+    if (!_writing) return false;
+    if (_wLen + len > kPayloadMax) { _writing = false; return false; }
+    _wCrc = crc32Bytes(buf, len, _wCrc);
+    while (len) {
+        size_t n = sizeof _wBuf - _wFill;
+        if (n > len) n = len;
+        memcpy(_wBuf + _wFill, buf, n);
+        _wFill += n;
+        _wLen += n;
+        buf += n;
+        len -= n;
+        // a chunk is flushed when full, always at a word boundary (256 is a multiple of 4)
+        if (_wFill == sizeof _wBuf && !flushChunk()) { _writing = false; return false; }
+    }
+    return true;
+}
+
+bool FlashStore::finishWrite()
+{
+    if (!_writing) return false;
+    _writing = false;
+    if (!flushChunk()) return false;
     flash_nrf5x_flush();
-    // the header is the commit record
     Header h;
     h.magic = MAGIC;
     h.seq = _seq + 1;
-    h.len = (uint32_t)len;
-    h.crc = crc32Bytes(buf, len);
+    h.len = _wLen;
+    h.crc = _wCrc;
     h.hcrc = crc32Bytes((const uint8_t *)&h, 16);
-    if (flash_nrf5x_write(base, &h, sizeof h) != (int)sizeof h) { flash_nrf5x_flush(); return false; }
+    if (flash_nrf5x_write(slotAddr(_wTarget), &h, sizeof h) != (int)sizeof h) { flash_nrf5x_flush(); return false; }
     flash_nrf5x_flush();
     Header check;
-    if (!valid(target, check)) return false;
-    _cur = target;
+    if (!valid(_wTarget, check)) return false;
+    _cur = _wTarget;
     _seq = h.seq;
     _len = h.len;
     return true;
+}
+
+bool FlashStore::commit(const uint8_t *buf, size_t len)
+{
+    return beginWrite() && append(buf, len) && finishWrite();
 }

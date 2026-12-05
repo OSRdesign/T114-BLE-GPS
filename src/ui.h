@@ -33,6 +33,8 @@ private:
     void pageLinks(Gnss &gnss, Battery &bat, Links &links);
     void pageBle(Links &links);
     void pageNav();
+    uint8_t navMenuCount() const;
+    uint8_t navMenuId(uint8_t i) const;
     void screenNavMenu();
     void drawArrow(int cx, int cy, int r, float deg, uint16_t color, bool filled);
     void pairingOverlay(Links &links);

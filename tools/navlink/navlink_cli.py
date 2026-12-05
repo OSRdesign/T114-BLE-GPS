@@ -6,6 +6,9 @@
   navlink_cli.py --usb COM13 goto 48.8584 2.2945 "Tour Eiffel"
   navlink_cli.py --usb COM13 put-gpx examples/paris.gpx
   navlink_cli.py --usb COM13 ls | goto-id 1234 | rm 1234 | rm --all | pause | resume | stop | cfg radius=30 | watch
+  navlink_cli.py --usb COM13 put-gpx hike.gpx --tracks      (routes; tracks are simplified to fit the device)
+  navlink_cli.py --usb COM13 routes | route-get ID | route-rm ID | follow ID [--reverse] [--start nearest|first|N]
+  navlink_cli.py --usb COM13 next | prev | restart | reverse
 
 Needs pyserial for USB and bleak for Bluetooth (pip install pyserial bleak).
 """
@@ -65,27 +68,43 @@ class BleTransport:
     async def _main(self):
         import asyncio
         from bleak import BleakClient, BleakScanner
-        try:
-            target = self.address
-            if not target:
-                found = await BleakScanner.discover(timeout=self.scan_s, return_adv=True)
-                for dev, adv in found.values():
-                    if SERVICE_UUID in [u.lower() for u in adv.service_uuids]:
-                        target = dev
-                        break
+        self.stop = asyncio.Event()
+        self.client = None
+        last = None
+        for attempt in range(4):       # a board that has just dropped a link needs a moment before it is found again
+            try:
+                target = self.address
                 if not target:
-                    raise RuntimeError("no device advertising the NavLink service found (is it on, and not connected to another host?)")
-            self.client = BleakClient(target, timeout=20)
-            await self.client.connect()
-            await self.client.start_notify(TX_UUID, lambda _, data: self.q.put(bytes(data)))
-        except Exception as e:  # reported to the caller thread
-            self.error = e
+                    found = await BleakScanner.discover(timeout=self.scan_s, return_adv=True)
+                    for dev, adv in found.values():
+                        if SERVICE_UUID in [u.lower() for u in adv.service_uuids]:
+                            target = dev
+                            break
+                    if not target:
+                        raise RuntimeError("no device advertising the NavLink service found (is it on, and not connected to another host?)")
+                self.client = BleakClient(target, timeout=20)
+                await self.client.connect()
+                await self.client.start_notify(TX_UUID, lambda _, data: self.q.put(bytes(data)))
+                last = None
+                break
+            except Exception as e:
+                last = e
+                try:
+                    if self.client is not None:
+                        await self.client.disconnect()
+                except Exception:
+                    pass
+                await asyncio.sleep(2.0)
+        if last is not None:
+            self.error = last
             self.ready.set()
             return
         self.ready.set()
-        self.stop = asyncio.Event()
         await self.stop.wait()
-        await self.client.disconnect()
+        try:
+            await self.client.disconnect()
+        except Exception:
+            pass
 
     def write(self, data):
         import asyncio
@@ -109,8 +128,9 @@ class BleTransport:
                 return data
 
     def close(self):
-        self.loop.call_soon_threadsafe(self.stop.set)
-        time.sleep(0.5)
+        if getattr(self, "stop", None) is not None:
+            self.loop.call_soon_threadsafe(self.stop.set)
+        time.sleep(1.0)
 
 
 def scan(seconds=6.0, out=print):
@@ -155,11 +175,21 @@ def fmt_state(s):
     flags = [f for f, on in (("paused", s["paused"]), ("no GPS", not s["gps_ok"]), ("ARRIVED", s["arrived"])) if on]
     hd = "-" if s["heading"] is None else "%.0f" % s["heading"]
     eta = "-" if s["eta_s"] is None else "%d s" % s["eta_s"]
-    return "%s to %.6f, %.6f  distance %.1f m  bearing %.1f  heading %s  speed %.1f m/s  eta %s %s" % (
-        s["mode"], s["target"][0], s["target"][1], s["distance_m"], s["bearing"], hd, s["speed_ms"], eta, " ".join(flags))
+    where = "" if s["mode"] != "route" else " [route %d, point %d/%d, xte %.1f m, %d m left]" % (s["route_id"], s["leg"] + 1, s["legs"], s["xte_m"], s["remaining_m"])
+    flags += ["OFF ROUTE"] if s["off_route"] else []
+    return "%s to %.6f, %.6f  distance %.1f m  bearing %.1f  heading %s  speed %.1f m/s  eta %s %s%s" % (
+        s["mode"], s["target"][0], s["target"][1], s["distance_m"], s["bearing"], hd, s["speed_ms"], eta, " ".join(flags), where)
 
 
-def put_gpx(c, path, out=print):
+def route_records(pts, labelled):
+    recs = []
+    for i, p in enumerate(pts):
+        label = (p.get("name") or "") if labelled else ""
+        recs.append(n.route_point(p["lat"], p["lon"], label, 1 if (label and 0 < i < len(pts) - 1) else 0))
+    return recs
+
+
+def put_gpx(c, path, out=print, tracks=False, corridor=0, tolerance=10.0):
     data = gpx.parse_gpx(path)
     hello = n.decode_hello(c.request(n.HELLO, n.hello("navlink-cli"))[1])
     base = os.path.basename(path)
@@ -167,9 +197,10 @@ def put_gpx(c, path, out=print):
     for i, p in enumerate(data["waypoints"]):
         name = p["name"] or "WP%d" % (i + 1)
         recs.append(n.waypoint(gpx.stable_id(base, "wpt", i), p["lat"], p["lon"], name, alt=None if p["ele"] is None else round(p["ele"]), symbol=0))
-    if len(recs) > hello["max_wp"] - hello["wp_count"]:
-        out("warning: the device holds %d waypoints (%d used), only the first %d of the file will be sent" % (hello["max_wp"], hello["wp_count"], max(0, hello["max_wp"] - hello["wp_count"])))
-        recs = recs[:max(0, hello["max_wp"] - hello["wp_count"])]
+    room = max(0, hello["max_wp"] - hello["wp_count"])
+    if len(recs) > room:
+        out("warning: the device holds %d waypoints (%d used), only the first %d of the file will be sent" % (hello["max_wp"], hello["wp_count"], room))
+        recs = recs[:room]
     batches, cur, size = [], [], 1          # a frame carries the count byte and as many records as fit
     for r in recs:
         if cur and size + len(r) > n.MAX_PAYLOAD:
@@ -184,9 +215,34 @@ def put_gpx(c, path, out=print):
         c.request(n.WP_PUT, n.wp_put(batch))
         sent += len(batch)
     out("sent %d waypoint(s) from %s" % (sent, base))
-    if data["routes"] or data["tracks"]:
-        out("note: %d route(s) and %d track(s) in the file were not sent (route upload comes with firmware 0.5)" % (len(data["routes"]), len(data["tracks"])))
-    return sent
+
+    if not hello["features"] & 2:
+        if data["routes"] or data["tracks"]:
+            out("note: this firmware has no route support; routes and tracks in the file were not sent")
+        return sent
+    routes_sent = 0
+    items = [("rte", i, r["name"], r["points"], True) for i, r in enumerate(data["routes"])]
+    if tracks:
+        items += [("trk", i, t["name"], t["points"], False) for i, t in enumerate(data["tracks"])]
+    elif data["tracks"]:
+        out("note: %d track(s) in the file were skipped (use --tracks to send them as routes)" % len(data["tracks"]))
+    for kind, i, name, pts, labelled in items:
+        if len(pts) < 2:
+            out("skipped %s '%s': needs at least 2 points" % (kind, name))
+            continue
+        fitted, tol = gpx.fit(pts, hello["max_pts"], tolerance) if not labelled else (pts, 0)
+        if labelled and len(pts) > hello["max_pts"]:
+            fitted, tol = gpx.fit(pts, hello["max_pts"], tolerance)
+        if len(fitted) < len(pts):
+            out("%s '%s': %d points simplified to %d (tolerance %.0f m)" % (kind, name, len(pts), len(fitted), tol))
+        try:
+            length, rev = c.upload_route(gpx.stable_id(base, kind, i), name or "route", route_records(fitted, labelled), corridor_m=corridor)
+        except n.NavLinkError as e:
+            out("%s '%s' refused: %s" % (kind, name, e))
+            continue
+        routes_sent += 1
+        out("sent %s '%s': %d points, %.1f km" % (kind, name, len(fitted), length / 1000.0))
+    return sent + routes_sent
 
 
 def run(c, argv, out=print):
@@ -212,6 +268,21 @@ def run(c, argv, out=print):
     pu.add_argument("--radius", type=int, default=0)
     pg = sub.add_parser("put-gpx")
     pg.add_argument("file")
+    pg.add_argument("--tracks", action="store_true", help="also send <trk> tracks (simplified) as routes")
+    pg.add_argument("--corridor", type=int, default=0, help="corridor width in metres, 0 = device default")
+    pg.add_argument("--tolerance", type=float, default=10.0, help="simplification tolerance in metres")
+    sub.add_parser("routes")
+    rg = sub.add_parser("route-get")
+    rg.add_argument("id", type=lambda v: int(v, 0))
+    rr = sub.add_parser("route-rm")
+    rr.add_argument("ids", nargs="*", type=lambda v: int(v, 0))
+    rr.add_argument("--all", action="store_true")
+    fo = sub.add_parser("follow")
+    fo.add_argument("id", type=lambda v: int(v, 0))
+    fo.add_argument("--reverse", action="store_true")
+    fo.add_argument("--start", default="first", help="first, nearest, or a point number (1 based)")
+    for name in ("next", "prev", "restart", "reverse"):
+        sub.add_parser(name)
     rm = sub.add_parser("rm")
     rm.add_argument("ids", nargs="*", type=lambda v: int(v, 0))
     rm.add_argument("--all", action="store_true")
@@ -252,7 +323,43 @@ def run(c, argv, out=print):
         c.request(n.WP_PUT, n.wp_put([n.waypoint(wid, a.lat, a.lon, a.name, alt=a.alt, radius_m=a.radius)]))
         out("stored waypoint %d" % wid)
     elif a.cmd == "put-gpx":
-        put_gpx(c, a.file, out)
+        put_gpx(c, a.file, out, a.tracks, a.corridor, a.tolerance)
+    elif a.cmd == "routes":
+        total, page, start = 0, [], 0
+        while True:
+            total, chunk = n.decode_rt_list(c.request(n.RT_LIST, n.rt_list(start, 0))[1])
+            if not chunk:
+                break
+            page += chunk
+            start += len(chunk)
+        for r in page:
+            out("%10d  %-24s %4d points  %7.2f km%s%s" % (r["id"], r["name"], r["npoints"], r["length_m"] / 1000.0, "  loop" if r["loop"] else "",
+                                                          "  corridor %d m" % r["corridor"] if r["corridor"] else ""))
+        out("%d route(s)" % len(page))
+    elif a.cmd == "route-get":
+        start = 0
+        while True:
+            npts, st, pts = n.decode_rt_get(c.request(n.RT_GET, n.rt_get(a.id, start, 0))[1])
+            if not pts:
+                break
+            for i, p in enumerate(pts):
+                out("%4d  %10.6f %11.6f  %s%s" % (start + i + 1, p["lat"], p["lon"], p["label"], "  (announce)" if p["announce"] else ""))
+            start += len(pts)
+    elif a.cmd == "route-rm":
+        if not a.all and not a.ids:
+            out("give ids or --all")
+            return 2
+        deleted = struct.unpack("<H", c.request(n.RT_DEL, n.rt_del(a.ids, everything=a.all))[1])[0]
+        out("deleted %d" % deleted)
+    elif a.cmd == "follow":
+        mode, idx = {"first": (0, 0), "nearest": (1, 0)}.get(a.start, (2, 0))
+        if mode == 2:
+            idx = int(a.start) - 1
+        leg = struct.unpack("<H", c.request(n.NAV_ROUTE, n.nav_route(a.id, a.reverse, mode, idx))[1])[0]
+        out("following route %d%s, starting at point %d" % (a.id, " (reversed)" if a.reverse else "", leg + 1))
+    elif a.cmd in ("next", "prev", "restart", "reverse"):
+        c.request(n.NAV_CTRL, n.nav_ctrl({"next": n.NAV_NEXT, "prev": n.NAV_PREV, "restart": n.NAV_RESTART, "reverse": n.NAV_REVERSE}[a.cmd]))
+        out("ok")
     elif a.cmd == "rm":
         if not a.all and not a.ids:
             out("give ids or --all")

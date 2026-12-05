@@ -184,7 +184,7 @@ def nav_route(rid: int, reverse=False, start_mode: int = 0, start_index: int = 0
     return struct.pack("<IBBH", rid, 1 if reverse else 0, start_mode, start_index)
 
 
-NAV_STOP, NAV_PAUSE, NAV_RESUME, NAV_NEXT, NAV_PREV, NAV_RESTART = range(6)
+NAV_STOP, NAV_PAUSE, NAV_RESUME, NAV_NEXT, NAV_PREV, NAV_RESTART, NAV_REVERSE = range(7)
 
 
 def nav_ctrl(op: int) -> bytes:
@@ -250,6 +250,40 @@ def decode_wp_list(b: bytes):
     r = Reader(b)
     total, count = r.take("H"), r.take("B")
     return total, [decode_waypoint(r) for _ in range(count)]
+
+
+def decode_route_entry(r: Reader) -> dict:
+    rid, flags, corridor, npoints, length = r.take("I"), r.take("B"), r.take("H"), r.take("H"), r.take("I")
+    return dict(id=rid, loop=bool(flags & 1), corridor=corridor, npoints=npoints, length_m=length, name=r.str())
+
+
+def decode_rt_list(b: bytes):
+    r = Reader(b)
+    total, count = r.take("H"), r.take("B")
+    return total, [decode_route_entry(r) for _ in range(count)]
+
+
+def decode_route_point(r: Reader) -> dict:
+    lat, lon, flags = r.take("i"), r.take("i"), r.take("B")
+    return dict(lat=lat / 1e7, lon=lon / 1e7, announce=bool(flags & 1), must_reach=bool(flags & 2), label=r.str())
+
+
+def decode_rt_get(b: bytes):
+    r = Reader(b)
+    npoints, start, count = r.take("H"), r.take("H"), r.take("B")
+    return npoints, start, [decode_route_point(r) for _ in range(count)]
+
+
+def rt_del(ids=(), everything=False) -> bytes:
+    return bytes([1 if everything else 0, len(ids)]) + b"".join(struct.pack("<I", i) for i in ids)
+
+
+def rt_list(start=0, count=0) -> bytes:
+    return struct.pack("<HB", start, count)
+
+
+def rt_get(rid: int, start=0, count=0) -> bytes:
+    return struct.pack("<IHB", rid, start, count)
 
 
 def decode_cfg(b: bytes) -> dict:
@@ -323,6 +357,29 @@ class Client:
                 else:
                     got.append((t, seq, payload))
         return got
+
+    def upload_route(self, rid, name, points, loop=False, corridor_m=0, max_chunk=None):
+        """points: list of route_point() records. Returns (length_m, store_rev). Resumes from the device's next_expected."""
+        import struct as st
+        self.request(RT_BEGIN, rt_begin(rid, name, len(points), 0, loop, corridor_m))
+        limit = MAX_PAYLOAD - 3          # start:u16, count:u8
+        sent, wire = 0, b""
+        while sent < len(points):
+            chunk, size = [], 0
+            while sent + len(chunk) < len(points) and len(chunk) < (max_chunk or 24) and size + len(points[sent + len(chunk)]) <= limit:
+                size += len(points[sent + len(chunk)])
+                chunk.append(points[sent + len(chunk)])
+            status, body = self.request(RT_POINTS, rt_points(sent, chunk), check=False)
+            nxt = st.unpack("<H", body[:2])[0] if len(body) >= 2 else None
+            if status == S_OK and nxt == sent + len(chunk):
+                wire += b"".join(chunk)
+                sent = nxt
+            elif status == S_BAD_STATE and nxt is not None and nxt < sent:
+                raise NavLinkError(status, RT_POINTS)   # the device lost points: the caller restarts the upload
+            else:
+                raise NavLinkError(status, RT_POINTS)
+        _, body = self.request(RT_END, rt_end(wire))
+        return st.unpack("<II", body)
 
     def pump(self, seconds=0.0):
         """Read for a while and absorb whatever arrives (notifications)."""

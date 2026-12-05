@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <vector>
 #include "nav.h"
 #include "navlink.h"
 
@@ -254,6 +255,31 @@ static void testQueueAndLimits()
 }
 
 // ---- NavLink pieces ----
+struct VecSink : navlink::Sink {
+    std::vector<uint8_t> v;
+    size_t limit = (size_t)-1;
+    bool write(const uint8_t *d, size_t n) override
+    {
+        if (v.size() + n > limit) return false;
+        v.insert(v.end(), d, d + n);
+        return true;
+    }
+};
+static navlink::RouteStore g_routes; // big: kept off the stack
+
+// Adds a route (points as nav::RoutePoint) through the same staging path the protocol uses.
+static void addRoute(navlink::RouteStore &rs, uint32_t id, const char *name, bool loop, uint16_t corridor, const std::vector<nav::RoutePoint> &pts)
+{
+    navlink::RouteInfo h;
+    h.id = id; h.flags = loop ? 1 : 0; h.corridor = corridor; h.npoints = (uint16_t)pts.size();
+    strncpy(h.name, name, 24);
+    rs.begin(0, h);
+    std::vector<uint8_t> recs(pts.size() * navlink::kPointBytes);
+    for (size_t i = 0; i < pts.size(); i++) navlink::packPoint(pts[i], &recs[i * navlink::kPointBytes]);
+    CHECK(rs.append(recs.data(), (uint16_t)pts.size()));
+    CHECK(rs.commitStaged(1234));
+}
+
 static void testStorePersistence()
 {
     navlink::WaypointStore s;
@@ -270,14 +296,21 @@ static void testStorePersistence()
     e.setConfig(c);
     e.startGoto(48.8584, 2.2945, "Tour", 33, 0);
     e.pause();
-    uint8_t buf[2048];
-    size_t n = navlink::saveState(s, e, buf, sizeof buf);
-    CHECK(n > 0);
-    CHECK(navlink::saveState(s, e, buf, 10) == 0); // does not fit: refuses
+    g_routes.clear();
+    VecSink sink;
+    CHECK(navlink::saveState(sink, s, g_routes, e));
+    uint8_t buf[4096];
+    size_t n = sink.v.size();
+    CHECK(n > 0 && n < sizeof buf);
+    memcpy(buf, sink.v.data(), n);
+    VecSink tiny;
+    tiny.limit = 10;
+    CHECK(!navlink::saveState(tiny, s, g_routes, e)); // a sink that refuses makes the save fail
+    CHECK(navlink::stateSize(s, g_routes, e) == n);
 
     navlink::WaypointStore s2;
     nav::Engine e2;
-    CHECK(navlink::loadState(s2, e2, buf, n));
+    CHECK(navlink::loadState(s2, g_routes, e2, buf, n));
     CHECK(s2.count() == 5 && s2.rev() == s.rev());
     CHECK(s2.find(103) && s2.find(103)->symbol == 3 && strcmp(s2.find(102)->name, "wp\xC3\xA9" "2") == 0);
     CHECK(e2.config().radiusM == 40 && e2.config().alertM[2] == 50 && e2.config().autoAdvance == 0 && e2.config().minHeadingKmh10 == 20);
@@ -292,7 +325,7 @@ static void testStorePersistence()
         nav::Engine e3;
         navlink::Waypoint w; w.id = 1; w.lat = 1; w.lon = 1; strcpy(w.name, "keep");
         s3.put(w);
-        CHECK(!navlink::loadState(s3, e3, buf, cut));
+        CHECK(!navlink::loadState(s3, g_routes, e3, buf, cut));
         CHECK(s3.count() == 1 && !e3.state().active);
     }
     for (int i = 0; i < 3000; i++) {
@@ -302,13 +335,271 @@ static void testStorePersistence()
         for (int k = 0; k < flips; k++) bad[rand() % n] ^= (uint8_t)(1 << (rand() % 8));
         navlink::WaypointStore s3;
         nav::Engine e3;
-        navlink::loadState(s3, e3, bad, n); // may accept a harmless flip; must not crash
+        navlink::loadState(s3, g_routes, e3, bad, n); // may accept a harmless flip; must not crash
     }
     // empty state round trip
     navlink::WaypointStore s4; nav::Engine e4;
-    n = navlink::saveState(s4, e4, buf, sizeof buf);
+    VecSink sink4;
+    CHECK(navlink::saveState(sink4, s4, g_routes, e4));
+    n = sink4.v.size();
     navlink::WaypointStore s5; nav::Engine e5;
-    CHECK(n > 0 && navlink::loadState(s5, e5, buf, n) && s5.count() == 0 && !e5.state().active);
+    CHECK(n > 0 && navlink::loadState(s5, g_routes, e5, sink4.v.data(), n) && s5.count() == 0 && !e5.state().active);
+    // a version 1 image (what firmware 0.4 saved) still loads: it has no route fields
+    {
+        uint8_t v1[64];
+        navlink::Writer w(v1, sizeof v1);
+        w.u8('N'); w.u8('L'); w.u8(1); w.u32(7); w.u8(0);                         // header, revision 7, no waypoints
+        w.u16(25); w.u16(50); w.u16(500); w.u16(100); w.u16(0); w.u8(1); w.u16(30); // config
+        w.u8(0); w.u8(0); w.i32(0); w.i32(0); w.u16(0); w.str("");               // no target
+        navlink::WaypointStore s6; nav::Engine e6;
+        CHECK(navlink::loadState(s6, g_routes, e6, v1, w.n) && s6.rev() == 7 && e6.config().alertM[0] == 500 && !e6.state().active);
+    }
+}
+
+// ---- routes ----
+static std::vector<nav::RoutePoint> northLine(double lat0, double lon0, std::initializer_list<double> distsM, uint8_t flagsMid = 0)
+{
+    std::vector<nav::RoutePoint> v;
+    size_t i = 0;
+    for (double d : distsM) {
+        double la, lo;
+        nav::destination(lat0, lon0, 0, d, la, lo);
+        nav::RoutePoint p;
+        p.lat = (int32_t)llround(la * 1e7); p.lon = (int32_t)llround(lo * 1e7);
+        p.flags = (i > 0 && i + 1 < distsM.size()) ? flagsMid : 0;
+        snprintf(p.label, sizeof p.label, "P%u", (unsigned)i);
+        v.push_back(p);
+        i++;
+    }
+    return v;
+}
+
+static bool hasEvent(nav::Engine &e, uint8_t code, nav::Event *out = nullptr)
+{
+    nav::Event ev;
+    bool found = false;
+    while (e.popEvent(ev))
+        if (ev.code == code && !found) { found = true; if (out) *out = ev; }
+    return found;
+}
+
+static void testRouteFollowing()
+{
+    const double lat0 = 48.0, lon0 = 2.0;
+    auto pts = northLine(lat0, lon0, {0, 500, 1000, 1500}, nav::RP_ANNOUNCE);
+    nav::ArrayPoints src(pts.data(), (uint16_t)pts.size());
+    {
+        nav::Engine e;
+        CHECK(e.startRoute(77, "Line", 0, false, src, false, nav::START_FIRST, 0, 0));
+        CHECK(e.state().mode == nav::MODE_ROUTE && e.state().legs == 4 && e.state().leg == 0 && strcmp(e.state().name, "Line") == 0);
+        CHECK(hasEvent(e, nav::EV_NAV_STARTED));
+        Walker w(e, lat0, lon0 - 0.0002); // starts a little west of P0
+        w.run(90, 2.0, 6);
+        // walks north along the line with a small offset: legs advance, announced points raise events
+        w.run(0, 2.0, 10);
+        w.lat = lat0; w.lon = lon0;
+        int reached = 0;
+        nav::Event ev;
+        bool complete = false;
+        for (int i = 0; i < 5 * 900 && !complete; i++) {
+            w.step(0, 3.0);
+            while (e.popEvent(ev)) {
+                if (ev.code == nav::EV_WP_REACHED) { reached++; CHECK(ev.name[0] == 'P'); }
+                if (ev.code == nav::EV_ROUTE_COMPLETE) complete = true;
+            }
+        }
+        CHECK(complete);
+        CHECK(reached == 2); // P1 and P2 are announced, P3 is the end
+        CHECK(e.state().arrived && e.state().leg == 3);
+        CHECK(e.state().xteCm < 200 && e.state().xteCm > -200);
+    }
+    { // remaining distance and ETA span the whole route
+        nav::Engine e;
+        e.startRoute(1, "Line", 0, false, src, false, nav::START_FIRST, 0, 0);
+        Walker w(e, lat0, lon0);
+        w.run(0, 0, 3); // standing on P0 -> arrives there, moves to P1
+        w.run(0, 2.0, 60); // the speed average needs about 30 s to follow
+        double rem = e.state().remainingM;
+        CHECK(rem > 1300 && rem < 1450);
+        CHECK(e.state().etaS != nav::kEtaUnknown && e.state().etaS > rem / 2.2 && e.state().etaS < rem);
+    }
+    { // off route: 80 m east of a leg with the default 50 m corridor
+        nav::Engine e;
+        e.startRoute(1, "Line", 0, false, src, false, nav::START_INDEX, 1, 0);
+        double la, lo;
+        nav::destination(lat0, lon0, 0, 200, la, lo);
+        nav::destination(la, lo, 90, 80, la, lo);
+        Walker w(e, la, lo);
+        nav::Event ev;
+        bool off = false;
+        for (int i = 0; i < 5 * 8; i++) { w.step(0, 1.0); if (e.state().offRoute) off = true; }
+        CHECK(off);
+        CHECK(e.state().xteCm > 7000 && e.state().xteCm < 9000); // east of a northbound line = right = positive
+        bool got = false;
+        while (e.popEvent(ev)) if (ev.code == nav::EV_OFF_ROUTE) { got = true; CHECK(ev.value > 7000); }
+        CHECK(got);
+        // back to 20 m: below 80 % of the corridor for 5 s
+        nav::destination(lat0, lon0, 0, 300, w.lat, w.lon);
+        nav::destination(w.lat, w.lon, 90, 20, w.lat, w.lon);
+        for (int i = 0; i < 5 * 8; i++) w.step(0, 0.0);
+        CHECK(!e.state().offRoute && hasEvent(e, nav::EV_BACK_ON_ROUTE));
+    }
+    { // abeam: passing 35 m beside P2 (radius 25) moves on, unless the point must be reached
+        for (int must = 0; must < 2; must++) {
+            auto p2 = northLine(lat0, lon0, {0, 500, 1000, 1500}, must ? nav::RP_MUST_REACH : 0);
+            nav::ArrayPoints s2(p2.data(), (uint16_t)p2.size());
+            nav::Engine e;
+            e.startRoute(1, "Line", 0, false, s2, false, nav::START_INDEX, 2, 0); // heading for P2 (1000 m)
+            double la, lo;
+            nav::destination(lat0, lon0, 0, 900, la, lo);
+            nav::destination(la, lo, 90, 35, la, lo);
+            Walker w(e, la, lo);
+            w.run(0, 5.0, 40); // 200 m further north, beside and past P2
+            CHECK(e.state().leg == (must ? 2 : 3));
+        }
+    }
+    { // controls
+        nav::Engine e;
+        CHECK(!e.next(0) && !e.previous(0) && !e.restart(0) && !e.reverseRoute(0));
+        e.startRoute(1, "Line", 0, false, src, false, nav::START_FIRST, 0, 0);
+        CHECK(!e.previous(0));
+        CHECK(e.next(0) && e.next(0) && e.next(0) && e.state().leg == 3);
+        CHECK(!e.next(0) && e.state().leg == 3);
+        CHECK(e.previous(0) && e.state().leg == 2);
+        CHECK(e.restart(0) && e.state().leg == 0);
+        e.startGoto(48.5, 2.0, "g", 0, 0);
+        CHECK(!e.next(0) && !e.previous(0) && !e.restart(0) && !e.reverseRoute(0));
+    }
+    { // reverse: joins the nearest leg of the opposite direction
+        nav::Engine e;
+        e.startRoute(1, "Line", 0, false, src, false, nav::START_FIRST, 0, 0);
+        double la, lo;
+        nav::destination(lat0, lon0, 0, 700, la, lo); // between P1 and P2
+        Walker w(e, la, lo);
+        CHECK(e.reverseRoute(0));
+        w.step(0, 1.0);
+        CHECK(e.state().reversed && e.state().leg == 2); // reversed order is P3 P2 P1 P0; the line from P2 to P1 is leg 2
+        NEAR(e.state().targetLat, pts[1].lat / 1e7, 1e-6);
+    }
+    { // nearest start picks the leg the walker is on, or the nearest point when far from every leg
+        nav::Engine e;
+        e.startRoute(1, "Line", 0, false, src, false, nav::START_NEAREST, 0, 0);
+        double la, lo;
+        nav::destination(lat0, lon0, 0, 1200, la, lo);
+        Walker w(e, la, lo);
+        w.step(0, 1.0);
+        CHECK(e.state().leg == 3);
+        nav::Engine e2;
+        e2.startRoute(1, "Line", 0, false, src, false, nav::START_NEAREST, 0, 0);
+        nav::destination(lat0, lon0, 0, -300, la, lo); // south of the start: before every leg
+        Walker w2(e2, la, lo);
+        w2.step(0, 1.0);
+        CHECK(e2.state().leg == 0);
+    }
+    { // loop: a closing leg back to the first point
+        auto sq = northLine(lat0, lon0, {0, 300, 600});
+        nav::ArrayPoints s3(sq.data(), 3);
+        nav::Engine e;
+        e.startRoute(1, "Loop", 0, true, s3, false, nav::START_FIRST, 0, 0);
+        CHECK(e.state().legs == 4);
+        e.next(0); e.next(0); e.next(0);
+        CHECK(e.state().leg == 3);
+        NEAR(e.state().targetLat, sq[0].lat / 1e7, 1e-6); // the closing leg targets point 0
+        Walker w(e, lat0, lon0);
+        w.run(0, 0, 4);
+        CHECK(e.state().arrived && hasEvent(e, nav::EV_ROUTE_COMPLETE));
+    }
+    { // manual advance when auto advance is off
+        nav::Engine e;
+        nav::Config c;
+        c.autoAdvance = 0;
+        e.setConfig(c);
+        e.startRoute(1, "Line", 0, false, src, false, nav::START_FIRST, 0, 0);
+        Walker w(e, lat0, lon0);
+        w.run(0, 0, 4);
+        CHECK(e.state().arrived && e.state().leg == 0 && hasEvent(e, nav::EV_WP_REACHED));
+        CHECK(e.next(0) && !e.state().arrived && e.state().leg == 1);
+    }
+    { // invalid input is refused
+        nav::Engine e;
+        nav::ArrayPoints none(nullptr, 0);
+        CHECK(!e.startRoute(1, "x", 0, false, none, false, nav::START_FIRST, 0, 0) && !e.state().active);
+        std::vector<nav::RoutePoint> bad = pts;
+        bad[2].lat = 950000000;
+        nav::ArrayPoints sb(bad.data(), (uint16_t)bad.size());
+        CHECK(!e.startRoute(1, "x", 0, false, sb, false, nav::START_FIRST, 0, 0) && !e.state().active);
+        CHECK(e.startRoute(1, "x", 0, false, src, false, nav::START_INDEX, 99, 0) && e.state().leg == 3); // clamped
+    }
+}
+
+static void testRoutePersistence()
+{
+    const double lat0 = 48.0, lon0 = 2.0;
+    auto a = northLine(lat0, lon0, {0, 500, 1000, 1500}, nav::RP_ANNOUNCE);
+    auto b = northLine(lat0 + 0.1, lon0, {0, 250, 800});
+    navlink::WaypointStore s;
+    nav::Engine e;
+    g_routes.clear();
+    addRoute(g_routes, 10, "Route \xC3\xA9t\xC3\xA9", false, 60, a);
+    addRoute(g_routes, 11, "Second", true, 0, b);
+    CHECK(g_routes.count() == 2 && g_routes.find(10)->npoints == 4 && g_routes.find(11)->flags == 1);
+    navlink::StoredPoints sp(*g_routes.find(10));
+    CHECK(e.startRoute(10, g_routes.find(10)->name, 60, false, sp, true, nav::START_INDEX, 2, 0));
+    e.pause();
+    e.resume(0);
+
+    VecSink sink;
+    CHECK(navlink::saveState(sink, s, g_routes, e));
+    CHECK(navlink::stateSize(s, g_routes, e) == sink.v.size());
+    std::vector<uint8_t> img = sink.v; // the "flash"
+
+    navlink::WaypointStore s2;
+    nav::Engine e2;
+    static navlink::RouteStore r2;
+    CHECK(navlink::loadState(s2, r2, e2, img.data(), img.size()));
+    CHECK(r2.count() == 2 && strcmp(r2.find(10)->name, "Route \xC3\xA9t\xC3\xA9") == 0 && r2.find(10)->corridor == 60 && r2.find(11)->npoints == 3);
+    CHECK(e2.state().active && e2.state().mode == nav::MODE_ROUTE && e2.state().routeId == 10 && e2.state().reversed);
+    CHECK(e2.state().leg == 2 && e2.state().paused && e2.state().legs == 4); // restored paused, at the same leg
+    CHECK(e2.state().corridorM == 60);
+    nav::Event ev;
+    CHECK(!e2.popEvent(ev));
+    nav::RoutePoint p;
+    CHECK(navlink::unpackPoint(r2.find(10)->pts + 2 * navlink::kPointBytes, p) && strcmp(p.label, "P2") == 0);
+
+    // the engine kept its own copy: it does not care when the stored route goes away
+    r2.clear();
+    CHECK(e2.state().active && e2.state().legs == 4);
+    // reattach points a fresh index into a newer image
+    CHECK(navlink::reattachRoutes(r2, img.data(), img.size()) && r2.count() == 2);
+    // a route that was deleted: the saved navigation cannot come back, the rest loads
+    g_routes.del(10);
+    VecSink sink2;
+    CHECK(navlink::saveState(sink2, s, g_routes, e));
+    navlink::WaypointStore s3; nav::Engine e3; static navlink::RouteStore r3;
+    CHECK(navlink::loadState(s3, r3, e3, sink2.v.data(), sink2.v.size()) && r3.count() == 1 && !e3.state().active);
+
+    // truncations and corruptions never crash or half-apply
+    for (size_t cut = 0; cut < img.size(); cut += 1 + img.size() / 400) {
+        navlink::WaypointStore sx; nav::Engine ex; static navlink::RouteStore rx;
+        rx.clear();
+        CHECK(!navlink::loadState(sx, rx, ex, img.data(), cut));
+        CHECK(rx.count() == 0 && !ex.state().active);
+    }
+    for (int i = 0; i < 2000; i++) {
+        std::vector<uint8_t> bad = img;
+        int flips = 1 + rand() % 4;
+        for (int k = 0; k < flips; k++) bad[rand() % bad.size()] ^= (uint8_t)(1 << (rand() % 8));
+        navlink::WaypointStore sx; nav::Engine ex; static navlink::RouteStore rx;
+        navlink::loadState(sx, rx, ex, bad.data(), bad.size());
+    }
+    // a point with a latitude of 95 degrees makes the image invalid
+    {
+        std::vector<uint8_t> bad = img;
+        size_t off = bad.size() - 3 * navlink::kPointBytes; // second route, first point
+        bad[off + 3] = 0x7F;
+        navlink::WaypointStore sx; nav::Engine ex; static navlink::RouteStore rx;
+        CHECK(!navlink::loadState(sx, rx, ex, bad.data(), bad.size()));
+    }
 }
 
 static void testWriterReader()
@@ -397,6 +688,8 @@ int main(int argc, char **argv)
     testPauseAndRadius();
     testQueueAndLimits();
     testStorePersistence();
+    testRouteFollowing();
+    testRoutePersistence();
     testWriterReader();
     testFraming();
     if (failures) { printf("%d check(s) failed\n", failures); return 1; }

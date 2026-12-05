@@ -177,7 +177,7 @@ Altitude `int16` metres, `-32768` = unknown.
 | 0x26 | RT_GET | `id:u32, start:u16, max:u8` | `npoints:u16, start:u16, count:u8, point[count]` |
 | 0x30 | NAV_GOTO | `0, id:u32` stored waypoint, or `1, lat:i32, lon:i32, name:str` temporary | (none) |
 | 0x31 | NAV_ROUTE | `id:u32, reverse:u8, start_mode:u8, start_index:u16` | `leg:u16` |
-| 0x32 | NAV_CTRL | `op:u8` (0 stop, 1 pause, 2 resume, 3 next, 4 previous, 5 restart) | (none) |
+| 0x32 | NAV_CTRL | `op:u8` (0 stop, 1 pause, 2 resume, 3 next, 4 previous, 5 restart, 6 reverse); 3 to 6 apply to routes only, `BAD_STATE` for a goto | (none) |
 | 0x33 | NAV_STATE_GET | (none) | nav state record |
 | 0x40 | NAV_STATE | device to host, nav state record | |
 | 0x41 | EVENT | device to host, `code:u8, leg:u16, value:i32, name:str` | |
@@ -267,7 +267,9 @@ host                                    device
 - `RT_POINTS` must start at `next_expected`. A chunk the device already holds is acknowledged without
   change (a lost response is simply retried); a chunk starting beyond `next_expected` is `BAD_STATE` and the
   response still carries `next_expected`, so the host resumes from there.
-- CRC-32 is zlib's, over the concatenated point records of all chunks in order.
+- CRC-32 is zlib's, over the concatenated point records of all chunks in order, exactly as they were sent (the device counts only the part of an overlapping chunk it did not hold yet).
+- The device computes `length_m` itself (host value ignored) and refuses a route with a leg over 200 km (`BAD_PARAM`). `RT_END` is answered only after the state is **saved to flash**; a failed save answers `INTERNAL` and the old data stays.
+- `RT_DEL` is saved the same way. Deleting the route being followed stops navigation.
 - With MTU 247 a chunk holds about 20 points. 500 points are 25 requests, about one second.
 
 ### 5.6 Examples (produced by the reference codec)
@@ -330,7 +332,8 @@ and driving. Legs longer than 200 km are rejected at upload.
   Debounced over 2 fixes. This keeps a route moving when the point is cut inside the radius' blind spot.
 - **Start:** `start_mode` 0 first leg, 2 explicit leg, 1 nearest leg: the leg with the smallest
   `|xte|` whose along-track lies inside the leg; if none, the leg of the nearest point.
-- **Reverse:** the same route walked backwards (the point order is read from the end). Loop routes wrap around.
+- **Reverse:** the same route walked backwards (the point order is read from the end); the leg to join is chosen from the next fix, as for `start_mode` 1. `NAV_CTRL` 6 does it while following.
+- **Loop routes** end with a closing leg back to the first point: a route of n points has n + 1 legs, and arriving at the first point again completes the lap (`ROUTE_COMPLETE`). `NAV_CTRL` restart begins another lap.
 - **Off route:** `|xte|` above the corridor for 5 s raises event 3 once and sets the flag; it clears and raises
   event 4 when `|xte|` falls below 80 % of the corridor for 5 s.
 - **Distance alerts:** each configured threshold fires once per approach to a point (event 5) and re-arms when the
@@ -338,7 +341,7 @@ and driving. Legs longer than 200 km are rejected at upload.
 - **ETA:** remaining route length divided by the ground speed averaged over 30 s (exponential); unknown below 0.5 m/s.
 - **GPS lost** (no fix for 10 s): navigation holds its state, shows the last known figures greyed, events 8 and 9.
 - **Persistence:** target, route, leg, direction and pause are saved when they change. After a reboot navigation
-  restores **paused**; one press (or `NAV_CTRL resume`) continues.
+  restores **paused** (always, whatever it was before); one press (or `NAV_CTRL resume`) continues.
 
 ### 6.2 UI
 
@@ -356,25 +359,20 @@ and driving. Legs longer than 200 km are rejected at upload.
 
 ### 6.3 Storage
 
-Records are tiny (a waypoint 19 to 43 bytes, a route point 10 to 22). What differs is the store:
+Records are tiny (a waypoint 19 to 43 bytes, a route point 10 to 22), so the limits come from the store:
 
-| Store | T114 version 1 | T114 later (private region) | ESP32 |
-|---|---|---|---|
-| Medium | LittleFS shared with settings and bonds, 28 KB | second LittleFS on a reserved flash region | LittleFS partition, 1 MB or more |
-| Layout | one packed file `/nav` rewritten atomically (temp file and rename) | one file per route | one file per route |
-| Waypoints | 32 | 512 | 1000 |
-| Routes | 4 | 32 | 50 |
-| Points per route | 300, 600 in total | 2000 | 5000 |
+| | T114 (0.5) | ESP32 (plan) |
+|---|---|---|
+| Medium | its own 320 KB flash region `0x9D000..0xED000`, outside the 28 KB LittleFS of settings and Bluetooth bonds | LittleFS partition, 1 MB or more |
+| Layout | two 160 KB slots, written alternately: the new copy goes to the other slot, its header (sequence, length, CRC-32) last | one file per route |
+| Waypoints | 128 | 1000 |
+| Routes | 16 | 50 |
+| Points per route | 1000 (the route being followed is copied to RAM, 24 KB) | 5000 |
+| Total | state size at most 156 KB, reported as `free_bytes` in HELLO | |
 
-The T114 numbers are conservative estimates from 8 to 12 KB of free space and must be measured on the device
-before they are put in the HELLO response. The device advertises the real limits in HELLO (`max_wp`, `max_rt`,
-`max_pts`, `free_bytes`) and the host adapts: it must simplify a track to fit.
+The application region ends at `0x9D000` (`ld/t114_app.ld`); a firmware update (UF2) only rewrites the pages it carries, so waypoints and routes survive it, as do the Bluetooth bonds. The state is one image (`N L` version 2: revision, waypoints, config, target, routes); routes are fixed 21 byte point records read **in place from flash**, and a save streams waypoints from RAM and routes straight from the old slot into the new one, so no large RAM buffer is needed. Version 1 images (firmware 0.4) still load.
 
-The private region on the T114: shrink the application region in the linker script (`FLASH` ends at
-0xED000 today, firmware uses about 0x5A000), reserve for example 0xA0000 to 0xE8000, and create a second
-`Adafruit_LittleFS` with a block device on top of the core's SoftDevice-safe flash routines. The UF2 update
-only rewrites the pages it carries, so the store survives firmware updates, as the Bluetooth bonds do now.
-This is a contained but delicate change and is **not** needed for version 1.
+The device advertises the real limits in HELLO (`max_wp`, `max_rt`, `max_pts`, `free_bytes`) and the host adapts: it simplifies a track (Ramer-Douglas-Peucker, tolerance growing from 10 m) to fit.
 
 ### 6.4 Robustness and limits
 
@@ -458,7 +456,7 @@ with BLE and USB as interchangeable transports, and a simulator that speaks the 
 | Version | Content |
 |---|---|
 | 0.4 (implemented: waypoints, go to, NAV page, events, CLI with GPX waypoints; route types answer UNKNOWN_TYPE until 0.5) | Split portable code into `lib/` (geo, nav, protocol), NavLink service on BLE and USB, waypoints, go to, NAV page, events, reference CLI with GPX import |
-| 0.5 | Routes (upload, list, follow), cross-track, off-route and distance alerts, persistence, Deck Atlas integration |
+| 0.5 (implemented) | Routes (upload, list, read, follow, controls), cross-track, off-route and distance alerts, a dedicated 320 KB flash store, UTF-8 names on screen. Deck Atlas integration is up to the host |
 | 0.6 | LNS Navigation and Control Point, NMEA RMB / XTE / WPL out, WPL / RTE in |
 | 0.7 | "Mark here", track log in flash and export as GPX, optional private flash store on the T114 |
 | 1.0 | ESP32 port on the same protocol and engine (see `docs/ESP32-PORT.md`) |

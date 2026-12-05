@@ -59,7 +59,8 @@ void Engine::push(uint8_t code, uint16_t leg, int32_t value)
     e.code = code;
     e.leg = leg;
     e.value = value;
-    strncpy(e.name, st_.name, sizeof e.name - 1);
+    const char *nm = (st_.mode == MODE_ROUTE && st_.label[0] && (code == EV_WP_REACHED || code == EV_DIST_ALERT)) ? st_.label : st_.name;
+    strncpy(e.name, nm, sizeof e.name - 1);
     e.name[sizeof e.name - 1] = 0;
     if (qCount_ == 16) { // full: drop the oldest
         qHead_ = (qHead_ + 1) % 16;
@@ -89,6 +90,10 @@ bool Engine::startGoto(double lat, double lon, const char *name, uint16_t radius
 {
     if (!(lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180)) return false;
     st_ = State();
+    nPts_ = 0;
+    pendingNearest_ = false;
+    abeam_ = 0;
+    offSince_ = backSince_ = 0;
     st_.active = true;
     st_.mode = MODE_GOTO;
     st_.legs = 1;
@@ -151,6 +156,156 @@ void Engine::rearm(double distM, bool silent)
     baselined_ = true;
 }
 
+// ---- routes ----
+
+const RoutePoint &Engine::pt(uint16_t j) const
+{
+    uint16_t k = j >= nPts_ ? 0 : j; // the closing leg of a loop is point 0 again
+    return rp_[st_.reversed ? nPts_ - 1 - k : k];
+}
+
+void Engine::buildRemaining()
+{
+    uint16_t L = legCount();
+    remAfter_[L - 1] = 0;
+    for (int j = (int)L - 2; j >= 0; j--) {
+        const RoutePoint &a = pt((uint16_t)j), &b = pt((uint16_t)(j + 1));
+        remAfter_[j] = remAfter_[j + 1] + (uint32_t)(distanceM(a.lat / 1e7, a.lon / 1e7, b.lat / 1e7, b.lon / 1e7) + 0.5);
+    }
+}
+
+void Engine::setTarget()
+{
+    const RoutePoint &p = pt(st_.leg);
+    st_.targetLat = p.lat / 1e7;
+    st_.targetLon = p.lon / 1e7;
+    strncpy(st_.label, p.label, 12);
+    st_.label[12] = 0;
+    st_.radiusM = 0;
+}
+
+bool Engine::setupRoute(uint32_t id, const char *name, uint16_t corridorM, bool loop, const PointSource &src, bool reverse, uint32_t nowMs)
+{
+    uint16_t n = src.count();
+    if (n < 1 || n > NAV_MAX_ROUTE_PTS) return false;
+    for (uint16_t i = 0; i < n; i++) {
+        RoutePoint p;
+        if (!src.get(i, p) || p.lat < -900000000 || p.lat > 900000000 || p.lon < -1800000000 || p.lon > 1800000000) return false;
+    }
+    st_ = State();
+    for (uint16_t i = 0; i < n; i++) src.get(i, rp_[i]);
+    nPts_ = n;
+    st_.active = true;
+    st_.mode = MODE_ROUTE;
+    st_.routeId = id;
+    st_.loop = loop;
+    st_.reversed = reverse;
+    st_.corridorM = corridorM ? corridorM : cfg_.corridorM;
+    st_.legs = legCount();
+    copyName(st_.name, name);
+    st_.gpsOk = true;
+    lastValidMs_ = nowMs;
+    lastMs_ = 0;
+    inSinceMs_ = 0;
+    lostSent_ = baselined_ = haveEma_ = false;
+    ema_ = 0;
+    pendingNearest_ = false;
+    abeam_ = 0;
+    offSince_ = backSince_ = 0;
+    buildRemaining();
+    return true;
+}
+
+bool Engine::startRoute(uint32_t id, const char *name, uint16_t corridorM, bool loop, const PointSource &pts, bool reverse,
+                        uint8_t startMode, uint16_t startIdx, uint32_t nowMs)
+{
+    if (!setupRoute(id, name, corridorM, loop, pts, reverse, nowMs)) return false;
+    if (startMode == START_INDEX) st_.leg = startIdx < st_.legs ? startIdx : (uint16_t)(st_.legs - 1);
+    else st_.leg = 0;
+    pendingNearest_ = startMode == START_NEAREST;
+    setTarget();
+    push(EV_NAV_STARTED, st_.leg, 0);
+    return true;
+}
+
+bool Engine::restoreRoute(uint32_t id, const char *name, uint16_t corridorM, bool loop, const PointSource &pts, bool reverse, uint16_t leg)
+{
+    if (!setupRoute(id, name, corridorM, loop, pts, reverse, 0)) return false;
+    st_.leg = leg < st_.legs ? leg : (uint16_t)(st_.legs - 1);
+    setTarget();
+    qCount_ = 0;
+    st_.paused = true;
+    return true;
+}
+
+void Engine::advanceTo(uint16_t leg, bool announce)
+{
+    if (announce && (pt(st_.leg).flags & RP_ANNOUNCE)) push(EV_WP_REACHED, st_.leg, 0);
+    st_.leg = leg;
+    st_.arrived = false;
+    setTarget();
+    inSinceMs_ = 0;
+    baselined_ = false; // distance alerts of the new point re-arm from the next fix
+    abeam_ = 0;
+    offSince_ = backSince_ = 0;
+}
+
+bool Engine::next(uint32_t)
+{
+    if (!st_.active || st_.mode != MODE_ROUTE || st_.leg + 1 >= st_.legs) return false;
+    advanceTo((uint16_t)(st_.leg + 1), false);
+    return true;
+}
+
+bool Engine::previous(uint32_t)
+{
+    if (!st_.active || st_.mode != MODE_ROUTE || st_.leg == 0) return false;
+    advanceTo((uint16_t)(st_.leg - 1), false);
+    return true;
+}
+
+bool Engine::restart(uint32_t)
+{
+    if (!st_.active || st_.mode != MODE_ROUTE) return false;
+    advanceTo(0, false);
+    st_.offRoute = false;
+    return true;
+}
+
+bool Engine::reverseRoute(uint32_t)
+{
+    if (!st_.active || st_.mode != MODE_ROUTE) return false;
+    st_.reversed = !st_.reversed;
+    buildRemaining();
+    st_.offRoute = false;
+    advanceTo(0, false);
+    pendingNearest_ = true;
+    return true;
+}
+
+// The leg to join: the one whose line P(j-1) -> P(j) the position is abeam of and closest to; with none, the nearest point.
+void Engine::chooseNearest(double lat, double lon)
+{
+    uint16_t L = legCount(), best = 0;
+    double bestXt = 1e18;
+    bool found = false;
+    for (uint16_t j = 1; j < L; j++) {
+        const RoutePoint &a = pt((uint16_t)(j - 1)), &b = pt(j);
+        double xt, at;
+        trackPosition(a.lat / 1e7, a.lon / 1e7, b.lat / 1e7, b.lon / 1e7, lat, lon, xt, at);
+        double len = distanceM(a.lat / 1e7, a.lon / 1e7, b.lat / 1e7, b.lon / 1e7);
+        if (at >= 0 && at <= len && fabs(xt) < bestXt) { bestXt = fabs(xt); best = j; found = true; }
+    }
+    if (!found) {
+        double bd = 1e18;
+        for (uint16_t j = 0; j < L; j++) {
+            double d = distanceM(lat, lon, pt(j).lat / 1e7, pt(j).lon / 1e7);
+            if (d < bd) { bd = d; best = j; }
+        }
+    }
+    st_.leg = best;
+}
+
 void Engine::update(const Fix &f)
 {
     if (!st_.active) return;
@@ -171,12 +326,27 @@ void Engine::update(const Fix &f)
     }
     if (!f.valid) return; // keep the last figures
 
+    if (pendingNearest_ && st_.mode == MODE_ROUTE) {
+        pendingNearest_ = false;
+        chooseNearest(f.lat, f.lon);
+        setTarget();
+        baselined_ = false;
+    }
+
     double dist = distanceM(f.lat, f.lon, st_.targetLat, st_.targetLon);
+    bool route = st_.mode == MODE_ROUTE;
+    double legLen = 0, atM = 0, xtM = 0;
+    if (route && st_.leg > 0) {
+        const RoutePoint &a = pt((uint16_t)(st_.leg - 1));
+        legLen = distanceM(a.lat / 1e7, a.lon / 1e7, st_.targetLat, st_.targetLon);
+        trackPosition(a.lat / 1e7, a.lon / 1e7, st_.targetLat, st_.targetLon, f.lat, f.lon, xtM, atM);
+    }
     st_.haveFix = true;
     st_.bearingDeg = (float)bearingDeg(f.lat, f.lon, st_.targetLat, st_.targetLon);
     st_.distanceDm = (uint32_t)(dist * 10.0 + 0.5);
-    st_.remainingM = (uint32_t)(dist + 0.5);
-    st_.xteCm = 0;
+    double remaining = route ? dist + remAfter_[st_.leg] : dist;
+    st_.remainingM = (uint32_t)(remaining + 0.5);
+    st_.xteCm = route && st_.leg > 0 ? (int32_t)(xtM * 100.0 + (xtM < 0 ? -0.5 : 0.5)) : 0;
 
     // heading from the course over ground, only when moving fast enough
     if (f.courseValid && f.speedMs * 3.6f >= cfg_.minHeadingKmh10 / 10.0f) {
@@ -192,7 +362,7 @@ void Engine::update(const Fix &f)
     if (!haveEma_) { ema_ = f.speedMs; haveEma_ = true; }
     else if (dt > 0) { if (dt > 5) dt = 5; ema_ += dt / (30.0 + dt) * (f.speedMs - ema_); }
     st_.speedMs = (float)ema_;
-    st_.etaS = (ema_ >= 0.5 && !st_.arrived) ? (uint32_t)(dist / ema_ + 0.5) : kEtaUnknown;
+    st_.etaS = (ema_ >= 0.5 && !st_.arrived) ? (uint32_t)(remaining / ema_ + 0.5) : kEtaUnknown;
 
     if (st_.paused) return;
     if (!baselined_) rearm(dist, true);
@@ -204,12 +374,41 @@ void Engine::update(const Fix &f)
         if (dist <= eff) {
             if (!inSinceMs_) inSinceMs_ = now ? now : 1;
             if (now - inSinceMs_ >= kArriveHoldMs) {
+                bool last = !route || st_.leg + 1 >= st_.legs;
+                if (route && !last && cfg_.autoAdvance) {
+                    advanceTo((uint16_t)(st_.leg + 1), true); // quietly, unless the point asks to be announced
+                    return;
+                }
                 st_.arrived = true;
                 st_.etaS = kEtaUnknown;
-                push(EV_WP_REACHED, st_.leg, (int32_t)st_.distanceDm);
+                push(route && last ? EV_ROUTE_COMPLETE : EV_WP_REACHED, st_.leg, (int32_t)st_.distanceDm);
             }
         } else {
             inSinceMs_ = 0;
+        }
+    }
+
+    if (route && st_.leg > 0 && !st_.arrived) {
+        double corr = st_.corridorM;
+        double ax = fabs(xtM);
+        // abeam of an intermediate point (passed it without entering the radius) while inside the corridor: move on
+        if (cfg_.autoAdvance && st_.leg + 1 < st_.legs && !(pt(st_.leg).flags & RP_MUST_REACH) && atM >= legLen && ax <= corr) {
+            if (++abeam_ >= 2) { advanceTo((uint16_t)(st_.leg + 1), true); return; }
+        } else {
+            abeam_ = 0;
+        }
+        if (!st_.offRoute) {
+            if (ax > corr) {
+                if (!offSince_) offSince_ = now ? now : 1;
+                if (now - offSince_ >= 5000) { st_.offRoute = true; backSince_ = 0; push(EV_OFF_ROUTE, st_.leg, st_.xteCm); }
+            } else {
+                offSince_ = 0;
+            }
+        } else if (ax < corr * 0.8) {
+            if (!backSince_) backSince_ = now ? now : 1;
+            if (now - backSince_ >= 5000) { st_.offRoute = false; offSince_ = 0; push(EV_BACK_ON_ROUTE, st_.leg, st_.xteCm); }
+        } else {
+            backSince_ = 0;
         }
     }
 

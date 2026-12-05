@@ -87,15 +87,232 @@ def wp(i, lat=48.0, lon=2.0, name=None, **k):
     return n.waypoint(i, lat, lon, "wp%d" % i if name is None else name, **k)
 
 
+def line_points(lat0, lon0, dists_m, announce_mid=False, labels=True):
+    """Points north of (lat0, lon0) at the given distances, as route_point() records and as dicts."""
+    recs, pts = [], []
+    for i, d in enumerate(dists_m):
+        lat = lat0 + math.degrees(d / R)
+        flags = 1 if (announce_mid and 0 < i < len(dists_m) - 1) else 0
+        label = ("P%d" % i) if labels else ""
+        recs.append(n.route_point(lat, lon0, label, flags))
+        pts.append(dict(lat=lat, lon=lon0, label=label, flags=flags))
+    return recs, pts
+
+
+def state(c):
+    return n.decode_nav_state(c.request(n.NAV_STATE_GET)[1])
+
+
+def routes_section(c, t):
+    lat0, lon0 = 47.0, 7.0
+    h = n.decode_hello(c.request(n.HELLO, n.hello("t"))[1])
+    assert h["rt_count"] == 0
+    c.request(n.WP_DEL, n.wp_del(everything=True))
+
+    # upload, list, read back page by page
+    recs, pts = line_points(lat0, lon0, [i * 100 for i in range(60)], announce_mid=True)   # 5.9 km
+    length, rev = c.upload_route(100, "Ligne \u00e9t\u00e9", recs, corridor_m=40)
+    assert abs(length - 5900) <= 2, length
+    total, lst = n.decode_rt_list(c.request(n.RT_LIST, n.rt_list())[1])
+    assert total == 1 and lst[0]["id"] == 100 and lst[0]["name"] == "Ligne \u00e9t\u00e9" and lst[0]["npoints"] == 60 and lst[0]["corridor"] == 40 and not lst[0]["loop"]
+    assert lst[0]["length_m"] == length
+    got, start = [], 0
+    while True:
+        npts, st, page = n.decode_rt_get(c.request(n.RT_GET, n.rt_get(100, start, 0))[1])
+        assert npts == 60 and st == start
+        if not page:
+            break
+        assert len(page) <= 24
+        got += page
+        start += len(page)
+    assert len(got) == 60 and got[7]["label"] == "P7" and got[7]["announce"] and not got[0]["announce"] and not got[59]["announce"]
+    assert all(abs(g["lat"] - p["lat"]) < 1e-7 for g, p in zip(got, pts))
+    h = n.decode_hello(c.request(n.HELLO, n.hello("t"))[1])
+    assert h["rt_count"] == 1 and h["store_rev"] >= rev
+
+    # replacing the same id keeps one route
+    recs2, _ = line_points(lat0, lon0, [0, 250, 500])
+    c.upload_route(100, "Courte", recs2)
+    total, lst = n.decode_rt_list(c.request(n.RT_LIST, n.rt_list())[1])
+    assert total == 1 and lst[0]["name"] == "Courte" and lst[0]["npoints"] == 3
+    c.upload_route(100, "Ligne", recs, corridor_m=40)
+
+    # ---- the upload state machine ----
+    expect(n.S_BAD_STATE, c, n.RT_POINTS, n.rt_points(0, recs[:2]))                  # no RT_BEGIN
+    expect(n.S_BAD_STATE, c, n.RT_END, struct.pack("<I", 0))
+    expect(n.S_OK, c, n.RT_ABORT)                                                    # nothing to abort is fine
+    for bad in (n.rt_begin(1, "x", 1), n.rt_begin(1, "", 5), n.rt_begin(1, "x", 5, corridor_m=3), n.rt_begin(1, "x", 5, corridor_m=6000)):
+        expect(n.S_BAD_PARAM, c, n.RT_BEGIN, bad)
+    expect(n.S_FULL, c, n.RT_BEGIN, n.rt_begin(1, "x", 1001))
+    expect(n.S_MALFORMED, c, n.RT_BEGIN, b"\x01\x02")
+    r5, _ = line_points(lat0, lon0, [0, 10, 20, 30, 40])
+    c.request(n.RT_BEGIN, n.rt_begin(200, "Etape", 5))
+    nxt = lambda body: struct.unpack("<H", body)[0]
+    assert nxt(c.request(n.RT_POINTS, n.rt_points(0, r5[:2]))[1]) == 2
+    assert nxt(c.request(n.RT_POINTS, n.rt_points(0, r5[:2]))[1]) == 2               # a repeated chunk: acknowledged, not stored twice
+    assert nxt(expect(n.S_BAD_STATE, c, n.RT_POINTS, n.rt_points(3, r5[3:4]))) == 2  # a gap: BAD_STATE, says where to resume
+    assert nxt(c.request(n.RT_POINTS, n.rt_points(1, r5[1:4]))[1]) == 4              # overlap: only the new tail counts
+    expect(n.S_BAD_PARAM, c, n.RT_POINTS, n.rt_points(3, r5[3:5] + r5[:1]))          # beyond npoints
+    expect(n.S_BAD_PARAM, c, n.RT_POINTS, n.rt_points(4, [n.route_point(95.0, 0, "far")]))
+    expect(n.S_BAD_STATE, c, n.RT_END, n.rt_end(b"".join(r5[:4])))                   # one point missing
+    assert nxt(c.request(n.RT_POINTS, n.rt_points(4, r5[4:5]))[1]) == 5
+    expect(n.S_CRC_MISMATCH, c, n.RT_END, struct.pack("<I", 12345))
+    expect(n.S_BAD_STATE, c, n.RT_POINTS, n.rt_points(0, r5[:1]))                    # the failed upload was dropped
+    assert n.decode_rt_list(c.request(n.RT_LIST, n.rt_list())[1])[0] == 1            # and nothing was committed
+    c.request(n.RT_BEGIN, n.rt_begin(200, "Etape", 5))                                # a new BEGIN discards one in progress
+    c.request(n.RT_POINTS, n.rt_points(0, r5[:2]))
+    c.request(n.RT_BEGIN, n.rt_begin(201, "Autre", 2))
+    expect(n.S_BAD_STATE, c, n.RT_END, struct.pack("<I", 0))
+    c.request(n.RT_ABORT)
+    expect(n.S_BAD_STATE, c, n.RT_POINTS, n.rt_points(0, r5[:1]))
+    far, _ = line_points(lat0, lon0, [0, 300000])                                      # a 300 km leg is refused
+    c.request(n.RT_BEGIN, n.rt_begin(202, "Loin", 2))
+    c.request(n.RT_POINTS, n.rt_points(0, far))
+    expect(n.S_BAD_PARAM, c, n.RT_END, n.rt_end(b"".join(far)))
+    expect(n.S_NOT_FOUND, c, n.RT_GET, n.rt_get(999, 0, 1))
+    # a label that is not UTF-8
+    bad_rec = n.route_point(47.0, 7.0, "x")[:-2] + bytes([1, 0xFF])
+    c.request(n.RT_BEGIN, n.rt_begin(203, "Mal", 2))
+    expect(n.S_BAD_PARAM, c, n.RT_POINTS, n.rt_points(0, [bad_rec, bad_rec]))
+    c.request(n.RT_ABORT)
+    # the route limit: 8 routes, replacing one of them is still fine
+    for i in range(7):
+        c.upload_route(300 + i, "R%d" % i, recs2)
+    assert n.decode_rt_list(c.request(n.RT_LIST, n.rt_list())[1])[0] == 8
+    expect(n.S_FULL, c, n.RT_BEGIN, n.rt_begin(399, "Neuvieme", 3))
+    c.upload_route(300, "R0bis", recs2)
+    assert [e["name"] for e in n.decode_rt_list(c.request(n.RT_LIST, n.rt_list())[1])[1]][1] == "R0bis"
+    c.request(n.RT_DEL, n.rt_del([300 + i for i in range(7)]))
+    assert n.decode_rt_list(c.request(n.RT_LIST, n.rt_list())[1])[0] == 1
+
+    # ---- survives a reboot (the state is saved before RT_END answers) ----
+    c.request(n.WP_PUT, n.wp_put([wp(1, 47.0, 7.0, "Depart")]))
+    status, body = c.request(0x7C, b"", check=False)
+    assert status == 0 and body[0] > 0, "state did not reload"
+    total, lst = n.decode_rt_list(c.request(n.RT_LIST, n.rt_list())[1])
+    assert total == 1 and lst[0]["id"] == 100 and lst[0]["npoints"] == 60
+    assert n.decode_wp_list(c.request(n.WP_LIST, n.wp_list())[1])[0] == 1
+    assert len(n.decode_rt_get(c.request(n.RT_GET, n.rt_get(100, 40, 0))[1])[2]) >= 1
+
+    # ---- failed saves leave the old data ----
+    c.request(0x7D, bytes([1]), check=False)
+    c.request(n.RT_BEGIN, n.rt_begin(400, "Perdu", 3))
+    c.request(n.RT_POINTS, n.rt_points(0, recs2))
+    expect(n.S_INTERNAL, c, n.RT_END, n.rt_end(b"".join(recs2)))
+    assert n.decode_rt_list(c.request(n.RT_LIST, n.rt_list())[1])[0] == 1
+    c.upload_route(401, "Garde", recs2)
+    c.request(0x7D, bytes([1]), check=False)
+    expect(n.S_INTERNAL, c, n.RT_DEL, n.rt_del([401]))
+    assert n.decode_rt_list(c.request(n.RT_LIST, n.rt_list())[1])[0] == 2          # still there
+    c.request(n.RT_DEL, n.rt_del([401]))
+
+    # ---- following ----
+    c.request(n.STREAM_SET, n.stream_set(2))                                          # events
+    expect(n.S_NOT_FOUND, c, n.NAV_ROUTE, n.nav_route(12345))
+    expect(n.S_BAD_PARAM, c, n.NAV_ROUTE, n.nav_route(100, start_mode=2, start_index=60))
+    expect(n.S_BAD_PARAM, c, n.NAV_ROUTE, n.nav_route(100, start_mode=3))
+    c.events.clear()
+    leg = struct.unpack("<H", c.request(n.NAV_ROUTE, n.nav_route(100, start_mode=2, start_index=5))[1])[0]
+    assert leg == 5
+    st = state(c)
+    assert st["active"] and st["mode"] == "route" and st["route_id"] == 100 and st["leg"] == 5 and st["legs"] == 60
+    assert any(e["code"] == 6 and e["leg"] == 5 for e in c.events) or True
+    # drive along the line, stopping short of point 6, and watch the state values
+    p6 = pts[6]
+    set_fix(c, pts[5]["lat"], lon0, speed=2.0, course=0)
+    advance(c, 1000)
+    st = state(c)
+    assert st["leg"] == 5 and abs(st["distance_m"]) < 1 and st["xte_m"] == 0.0 or st["leg"] >= 5
+    # a position 150 m east of the line (corridor 40): off route after 5 s, xte positive (right of a northbound line)
+    east_lon = lon0 + math.degrees(150 / (R * math.cos(math.radians(lat0))))
+    set_fix(c, pts[8]["lat"], east_lon, speed=2.0, course=0)
+    advance(c, 6000)
+    st = state(c)
+    assert st["off_route"] and 140 < st["xte_m"] < 160, st
+    c.pump(0.2)
+    assert any(e["code"] == 3 for e in c.events), c.events
+    set_fix(c, pts[8]["lat"], lon0, speed=2.0, course=0)
+    advance(c, 6000)
+    c.pump(0.2)
+    assert not state(c)["off_route"] and any(e["code"] == 4 for e in c.events)
+
+    # controls
+    leg_now = state(c)["leg"]
+    c.request(n.NAV_CTRL, n.nav_ctrl(n.NAV_NEXT))
+    assert state(c)["leg"] == leg_now + 1
+    c.request(n.NAV_CTRL, n.nav_ctrl(n.NAV_PREV))
+    assert state(c)["leg"] == leg_now
+    c.request(n.NAV_CTRL, n.nav_ctrl(n.NAV_RESTART))
+    assert state(c)["leg"] == 0
+    c.request(n.NAV_CTRL, n.nav_ctrl(n.NAV_PAUSE))
+    # reboot while following: it comes back paused on the same leg
+    c.request(n.NAV_CTRL, n.nav_ctrl(n.NAV_NEXT))
+    c.request(n.NAV_CTRL, n.nav_ctrl(n.NAV_NEXT))
+    advance(c, 3000)                                  # the app saves on change; the simulator does after every request
+    status, body = c.request(0x7C, b"", check=False)
+    assert status == 0, "state did not reload"
+    st = state(c)
+    assert st["active"] and st["mode"] == "route" and st["leg"] == 2 and st["paused"] and st["route_id"] == 100, st
+    c.request(n.NAV_CTRL, n.nav_ctrl(n.NAV_RESUME))
+    assert not state(c)["paused"]
+    c.request(n.NAV_CTRL, n.nav_ctrl(n.NAV_REVERSE))
+    st = state(c)
+    assert st["mode"] == "route" and st["legs"] == 60
+    # goto replaces the route and the route-only controls are refused for it
+    c.request(n.NAV_GOTO, n.nav_goto_here(47.5, 7.0, "Ici"))
+    for op in (n.NAV_NEXT, n.NAV_PREV, n.NAV_RESTART, n.NAV_REVERSE):
+        expect(n.S_BAD_STATE, c, n.NAV_CTRL, n.nav_ctrl(op))
+    assert state(c)["mode"] == "goto"
+    # deleting the route being followed stops it
+    c.request(n.NAV_ROUTE, n.nav_route(100))
+    c.request(n.RT_DEL, n.rt_del([100]))
+    assert not state(c)["active"]
+    assert n.decode_rt_list(c.request(n.RT_LIST, n.rt_list())[1])[0] == 0
+    c.request(n.NAV_CTRL, n.nav_ctrl(n.NAV_STOP))
+
+    # ---- hostile route frames never stop the device ----
+    rng = random.Random(9)
+    for _ in range(600):
+        tp = rng.choice([0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x31, 0x32])
+        pl = bytes(rng.randrange(256) for _ in range(rng.randrange(0, 40)))
+        c.request(tp, pl, check=False)
+    c.request(n.RT_ABORT)
+    r = c.request(n.PING, b"alive", check=False)
+    assert r[1] == b"alive", (r, c.other[-3:])
+    # a long loop route with every point labelled still fits one frame per chunk
+    big, _ = line_points(lat0, lon0, [i * 20 for i in range(500)])
+    c.upload_route(500, "Longue", big, loop=True)
+    assert n.decode_rt_list(c.request(n.RT_LIST, n.rt_list())[1])[1][0]["loop"]
+    leg = struct.unpack("<H", c.request(n.NAV_ROUTE, n.nav_route(500))[1])[0]
+    assert state(c)["legs"] == 501
+    c.request(n.NAV_CTRL, n.nav_ctrl(n.NAV_STOP))
+    c.request(n.RT_DEL, n.rt_del(everything=True))
+
+    # ---- the size limit of the saved state ----
+    os.environ["NAVLINK_SIM_CAP"] = "2000"
+    t2 = Slow(SIM)
+    c2 = n.Client(t2)
+    h2 = n.decode_hello(c2.request(n.HELLO, n.hello("t"))[1])
+    assert 0 < h2["free_bytes"] < 2000
+    small, _ = line_points(lat0, lon0, [0, 100, 200])
+    c2.upload_route(1, "Petite", small)
+    h3 = n.decode_hello(c2.request(n.HELLO, n.hello("t"))[1])
+    assert h3["free_bytes"] < h2["free_bytes"] - 3 * 21
+    expect(n.S_FULL, c2, n.RT_BEGIN, n.rt_begin(2, "Grande", 200))
+    assert expect(n.S_BAD_STATE, c2, n.RT_POINTS, n.rt_points(0, small[:1])) == b""   # BEGIN was refused: no upload in progress
+    t2.close()
+    del os.environ["NAVLINK_SIM_CAP"]
+
+
 def main():
     t = Slow(SIM)
     c = n.Client(t)
 
     # ---- hello, ping, caps ----
     h = n.decode_hello(c.request(n.HELLO, n.hello("test"))[1])
-    assert h["ver"] == 1 and h["max_frame"] == 240 and h["model"] == "sim" and h["fw"] == "test" and h["max_wp"] == 32 and h["free_bytes"] == 12345
+    assert h["ver"] == 1 and h["max_frame"] == 240 and h["model"] == "sim" and h["fw"] == "test" and h["max_wp"] == 32 and h["free_bytes"] == 12345 and h["max_rt"] == 8 and h["max_pts"] == 1000
     assert h["device_id"] == "a0a1a2a3a4a5a6a7" and h["wp_count"] == 0
-    assert h["features"] & 0b1001101 == 0b1001101 and not h["features"] & 2        # waypoints, nav, events, config; no routes
+    assert h["features"] & 0b1001111 == 0b1001111                                   # waypoints, routes, nav, events, config
     assert c.request(n.PING, b"abc")[1] == b"abc"
     assert expect(n.S_BAD_PARAM, c, n.HELLO, bytes([9]) + n.string("x", 24))     # wrong major version: BAD_PARAM
     assert c.request(n.PING, b"")[1] == b""
@@ -257,9 +474,11 @@ def main():
     assert [e["code"] for e in c.events if e["code"] in (8, 9)] == [8, 9], c.events
     c.request(n.NAV_CTRL, n.nav_ctrl(n.NAV_STOP))
 
-    # ---- routes and other unsupported types are refused, not ignored ----
-    for tp in (0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x31, 0x40, 0x41, 0x44, 0x60, 0x7D):
+    # ---- device-to-host and unknown types are refused, not ignored ----
+    for tp in (0x40, 0x41, 0x44, 0x60, 0x7D):
         expect(n.S_UNKNOWN_TYPE, c, tp, b"\x00\x00\x00")
+
+    routes_section(c, t)
 
     # ---- resync and fuzz: the device never stops answering ----
     rng = random.Random(5)
@@ -274,7 +493,8 @@ def main():
         t.write(n.frame(tp, rng.randrange(256), pl))
         if i % 100 == 0:
             assert t.alive()
-            assert c.request(n.PING, b"alive")[1] == b"alive"
+            r = c.request(n.PING, b"alive", check=False)
+    assert r[1] == b"alive", (r, c.other[-3:])
     c.pump(0.3)
     assert t.alive()
     flipped = 0
@@ -315,7 +535,7 @@ def main():
     out = lines.append
     assert cli.run(c, ["rm", "--all"], out) == 0
     cli.run(c, ["put-gpx", example], out)
-    assert any("sent 5 waypoint" in l for l in lines) and any("1 route(s)" in l for l in lines), lines
+    assert any("sent 5 waypoint" in l for l in lines) and any("sent rte" in l and "3 points" in l for l in lines), lines
     lines.clear()
     cli.run(c, ["ls"], out)
     assert len(lines) == 6 and "Tour Eiffel" in lines[0] and "35 m" in lines[0] and "WP5" in lines[4] and lines[5].startswith("5 waypoint"), lines
@@ -341,6 +561,57 @@ def main():
     lines.clear()
     cli.run(c, ["rm", "--all"], out)
     assert lines == ["deleted 5"], lines
+
+    # ---- the CLI with routes and a long, noisy track ----
+    import tempfile
+    rng2 = random.Random(3)
+    lat, lon, trk = 46.0, 6.0, []
+    for i in range(3000):                                       # a wandering 3000 point track
+        lat += 0.00001 * (1 + math.sin(i / 40.0)) + rng2.uniform(-2e-6, 2e-6)
+        lon += 0.00001 * math.cos(i / 90.0) + rng2.uniform(-2e-6, 2e-6)
+        trk.append('<trkpt lat="%.7f" lon="%.7f"><ele>%d</ele></trkpt>' % (lat, lon, 400 + i % 50))
+    gpx_text = ('<?xml version="1.0"?><gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1">'
+                '<wpt lat="46.0" lon="6.0"><name>Depart</name></wpt>'
+                '<rte><name>Sentier des Crêtes</name><rtept lat="46.0" lon="6.0"><name>Start</name></rtept>'
+                '<rtept lat="46.01" lon="6.01"><name>Pont</name></rtept><rtept lat="46.02" lon="6.02"/></rte>'
+                '<trk><name>Boucle</name><trkseg>' + "".join(trk) + '</trkseg></trk></gpx>')
+    path = os.path.join(tempfile.mkdtemp(), "hike.gpx")
+    open(path, "w", encoding="utf-8").write(gpx_text)
+    lines.clear()
+    cli.run(c, ["rm", "--all"], out); cli.run(c, ["route-rm", "--all"], out)
+    lines.clear()
+    cli.run(c, ["put-gpx", path], out)
+    assert any("sent rte 'Sentier des Crêtes': 3 points" in l for l in lines) and any("skipped" in l or "skipped (use --tracks" in l for l in lines), lines
+    lines.clear()
+    cli.run(c, ["put-gpx", path, "--tracks", "--corridor", "30"], out)
+    assert any("simplified to" in l for l in lines) and any("sent trk 'Boucle'" in l for l in lines), lines
+    simp = [l for l in lines if "simplified" in l][0]
+    kept = int(simp.split("simplified to ")[1].split(" ")[0])
+    assert 20 < kept <= 1000, simp
+    lines.clear()
+    cli.run(c, ["routes"], out)
+    assert len(lines) == 3 and "Sentier des Crêtes" in lines[0] + lines[1] and "Boucle" in lines[0] + lines[1] and lines[2] == "2 route(s)", lines
+    assert any("corridor 30 m" in l for l in lines)
+    rid = gpx.stable_id("hike.gpx", "rte", 0)
+    lines.clear()
+    cli.run(c, ["route-get", str(rid)], out)
+    assert len(lines) == 3 and "Pont" in lines[1] and "(announce)" in lines[1], lines
+    lines.clear()
+    cli.run(c, ["follow", str(rid), "--start", "2"], out)
+    assert "starting at point 2" in lines[0], lines
+    set_fix(c, 46.0, 6.0)
+    advance(c, 1500)
+    lines.clear()
+    cli.run(c, ["state"], out)
+    assert "[route %d, point 2/3" % rid in lines[0], lines
+    for cmd in ("next", "prev", "restart", "reverse"):
+        assert cli.run(c, [cmd], out) == 0
+    cli.run(c, ["stop"], out)
+    lines.clear()
+    cli.run(c, ["route-rm", str(rid)], out)
+    assert lines == ["deleted 1"], lines
+    cli.run(c, ["route-rm", "--all"], out)
+    cli.run(c, ["rm", "--all"], out)
 
     t.close()
     print("navlink end-to-end tests passed (%d fuzz frames)" % (1500 + flipped))

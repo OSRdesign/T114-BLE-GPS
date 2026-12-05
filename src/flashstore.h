@@ -19,7 +19,12 @@ public:
 
     void begin();                                       // finds the newest valid slot
     const uint8_t *data(size_t &len) const;             // the current payload, read in place; nullptr if none
-    bool commit(const uint8_t *buf, size_t len);        // false: too big or a flash error (the old copy stays)
+    bool commit(const uint8_t *buf, size_t len);        // one buffer at once
+    // streaming: beginWrite(), append()..., finishWrite(). False: too big or a flash error; the old copy stays valid.
+    bool beginWrite();
+    bool append(const uint8_t *buf, size_t len);
+    bool finishWrite();
+    void abortWrite() { _writing = false; }
     uint32_t sequence() const { return _seq; }
     static uint32_t capacity() { return kPayloadMax; }
 
@@ -28,8 +33,14 @@ private:
         uint32_t magic, seq, len, crc, hcrc;
     };
     static bool valid(uint32_t slot, Header &h);
+    bool flushChunk();
     int8_t _cur = -1;
     uint32_t _seq = 0, _len = 0;
+    // write in progress
+    bool _writing = false;
+    uint8_t _wTarget = 0;
+    uint32_t _wLen = 0, _wCrc = 0, _wPages = 0, _wFill = 0;
+    uint8_t _wBuf[256];
 };
 
-uint32_t crc32Bytes(const uint8_t *p, size_t n);
+uint32_t crc32Bytes(const uint8_t *p, size_t n, uint32_t crc = 0); // zlib's, crc = result of the previous part
