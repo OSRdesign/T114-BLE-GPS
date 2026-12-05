@@ -97,6 +97,12 @@ struct FakeNav : NavSource {
         return false;
     }
     bool gotoWaypoint(uint32_t id) override { wentTo = id; return true; }
+    bool deleteWaypoint(uint32_t id) override
+    {
+        for (size_t i = 0; i < picks.size(); i++)
+            if (picks[i].id == id) { picks.erase(picks.begin() + i); return true; }
+        return false;
+    }
     void pump()
     {
         nav::Event e;
@@ -329,7 +335,28 @@ static void pickScenes(const char *dir, const char *rn)
     ui._lastActivity = g_ms;
     snprintf(name, sizeof name, "pick_%s_back", rn);
     shot(dir, name);
-    press(false); press(false);        // entry 2, then go there
+    press(false);                      // the first entry again
+    press(true);                       // hold: what to do with it
+    ui._lastActivity = g_ms;
+    snprintf(name, sizeof name, "pick_%s_act", rn);
+    shot(dir, name);
+    press(false);                      // DELETE
+    ui._lastActivity = g_ms;
+    snprintf(name, sizeof name, "pick_%s_act_del", rn);
+    shot(dir, name);
+    press(true);                       // confirmation, NO first
+    ui._lastActivity = g_ms;
+    snprintf(name, sizeof name, "pick_%s_confirm", rn);
+    shot(dir, name);
+    press(false);                      // YES
+    ui._lastActivity = g_ms;
+    snprintf(name, sizeof name, "pick_%s_confirm_yes", rn);
+    shot(dir, name);
+    press(true);                       // deleted: back in the list, which is one shorter
+    ui._lastActivity = g_ms;
+    snprintf(name, sizeof name, "pick_%s_deleted", rn);
+    shot(dir, name);
+    press(true);                       // options of the entry now showing, GO THERE
     press(true);
     fprintf(stderr, "went to %u\n", (unsigned)fakeNav.wentTo);
     // the NAVIGATE page with no target offers the picker

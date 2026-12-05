@@ -170,6 +170,14 @@ int main()
         } else if (f.type == 0x7D && f.len == 1) { // TEST_FAIL_SAVE: the next save fails
             failNextSave = f.payload[0] != 0;
             ack(f.type, f.seq);
+        } else if (f.type == 0x7A && f.len == 4) { // TEST_DELETE_ID: the device deletes a waypoint itself; status 0 deleted, 1 unknown
+            navlink::Reader r(f.payload, f.len);
+            uint8_t st = server.deleteWaypoint(r.u32()) ? 0 : 1;
+            drainEvents();
+            if (server.takeDirty()) persistNow(nullptr);
+            uint8_t buf[navlink::kMaxEncoded];
+            size_t n = navlink::encodeFrame(f.type | 0x80, f.seq, &st, 1, buf, sizeof buf);
+            emit(nullptr, 0, buf, n);
         } else if (f.type == 0x7B) { // TEST_MARK: the mark-here action with the current fix; reply status 0 ok, 1 no fix, 2 full
             uint8_t st = 0;
             if (!fix.valid) st = 1;

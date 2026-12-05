@@ -35,4 +35,5 @@ public:
     virtual uint16_t pickList(PickEntry *out, uint16_t cap, bool haveFix, double lat, double lon) = 0;
     virtual bool lastMark(PickEntry &e) = 0;   // the newest mark, if any
     virtual bool gotoWaypoint(uint32_t id) = 0; // start navigating to it
+    virtual bool deleteWaypoint(uint32_t id) = 0; // saved with the rest of the state; a running navigation to it goes on
 };

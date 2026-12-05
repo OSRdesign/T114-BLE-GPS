@@ -13,7 +13,7 @@ public:
     void update(Gnss &gnss, Battery &bat, Links &links, Trip &trip, NavSource &nav);
     bool screenOn() const { return _bl; }
 private:
-    enum Mode : uint8_t { MODE_MAIN, MODE_SETTINGS, MODE_EDIT, MODE_NAV, MODE_POS, MODE_PICK };
+    enum Mode : uint8_t { MODE_MAIN, MODE_SETTINGS, MODE_EDIT, MODE_NAV, MODE_POS, MODE_PICK, MODE_PICK_ACT, MODE_PICK_DEL };
 
     void setBacklight(bool on);
     void applyRotation();
@@ -39,6 +39,9 @@ private:
     void screenPosMenu(Gnss &gnss);
     void screenPick(Gnss &gnss);
     void openPicker(Gnss &gnss);
+    void refillPicker(Gnss &gnss); // after a delete: same list without it, selection kept
+    void screenPickAct();
+    void screenPickDel();
     uint8_t posMenuCount() const;
     uint8_t posMenuId(uint8_t i) const;
     void showToast(const char *text, uint16_t color);
@@ -59,6 +62,7 @@ private:
     NavSource::PickEntry _lastMark;
     NavSource::PickEntry _pick[NavSource::kPickMax];
     uint16_t _pickN = 0, _pickSel = 0;
+    uint8_t _actSel = 0; // action menu of a picked waypoint: go there, delete, back
     char _toast[28] = "";
     uint16_t _toastColor = 0;
     uint32_t _toastMs = 0;

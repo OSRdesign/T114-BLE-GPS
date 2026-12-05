@@ -262,6 +262,7 @@ public:
         : store_(s), routes_(r), eng_(e), caps_(c), emit_(emit), ctx_(ctx) {}
     void setPersist(PersistFn fn, void *ctx) { persist_ = fn; persistCtx_ = ctx; }
     void setTrack(TrackAccess *t) { track_ = t; if (t) caps_.features |= F_TRACKLOG; }
+    bool deleteWaypoint(uint32_t id); // the device deleted one (picker): marks the state dirty and announces the change
     bool gotoWaypoint(uint32_t id, uint32_t nowMs); // start navigating to a stored waypoint (false: unknown id)
     void localStoreChange() { dirty_ = true; storeChanged(); } // the device itself changed the waypoints (mark here)
 

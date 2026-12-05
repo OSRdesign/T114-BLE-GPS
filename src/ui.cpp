@@ -32,6 +32,8 @@ static void applyPalette(bool night)
 enum { NM_PAUSE, NM_NEXT, NM_PREV, NM_REVERSE, NM_STOP, NM_BACK };
 // entries of the position menu (hold on the POSITION page)
 enum { PM_MARK, PM_LAST, PM_LIST, PM_TRACK, PM_OFF, PM_BACK };
+// actions on a picked waypoint
+enum { PA_GO, PA_DELETE, PA_BACK, PA_ITEMS };
 enum { P_POS, P_NAV, P_SPEED, P_GNSS, P_TIME, P_TRIP, P_LINKS, P_BLE, P_SET, PAGES };
 enum { S_ORIENT, S_BRIGHT, S_NIGHT, S_TIMEOUT, S_LED, S_COORD, S_TZ, S_SPEED, S_RATE, S_GPSRESET, S_LOWBAT, S_BLEPIN, S_TRACK, S_TRKCLEAR, S_FORGET, S_POWER, S_BACK, SET_ITEMS };
 static bool isConfirmItem(uint8_t s) { return s == S_GPSRESET || s == S_FORGET || s == S_POWER || s == S_TRKCLEAR; }
@@ -239,6 +241,8 @@ void Ui::onShort()
     case MODE_NAV: _navSel = (_navSel + 1) % navMenuCount(); break;
     case MODE_POS: _posSel = (_posSel + 1) % posMenuCount(); break;
     case MODE_PICK: _pickSel = (_pickSel + 1) % (_pickN + 1); break; // the last entry is BACK
+    case MODE_PICK_ACT: _actSel = (_actSel + 1) % PA_ITEMS; break;
+    case MODE_PICK_DEL: _confirm = !_confirm; break;
     default: editNext(); break;
     }
 }
@@ -334,8 +338,33 @@ void Ui::onLong(Gnss &gnss, Battery &bat, Links &links, Trip &trip)
         _mode = MODE_MAIN;
         break;
     case MODE_PICK:
-        if (_nav && _pickSel < _pickN && _nav->gotoWaypoint(_pick[_pickSel].id)) _page = P_NAV;
-        _mode = MODE_MAIN;
+        if (_nav && _pickSel < _pickN) { // a waypoint: what to do with it
+            _mode = MODE_PICK_ACT;
+            _actSel = 0;
+        } else {
+            _mode = MODE_MAIN;
+        }
+        break;
+    case MODE_PICK_ACT:
+        if (_actSel == PA_GO) {
+            if (_nav && _pickSel < _pickN && _nav->gotoWaypoint(_pick[_pickSel].id)) _page = P_NAV;
+            _mode = MODE_MAIN;
+        } else if (_actSel == PA_DELETE) {
+            _mode = MODE_PICK_DEL;
+            _confirm = false;
+        } else {
+            _mode = MODE_PICK;
+        }
+        break;
+    case MODE_PICK_DEL:
+        if (_confirm && _nav && _pickSel < _pickN) {
+            char t[28];
+            snprintf(t, sizeof t, "DELETED %s", _pick[_pickSel].name);
+            bool ok = _nav->deleteWaypoint(_pick[_pickSel].id);
+            showToast(ok ? t : "DELETE FAILED", ok ? C_OK : C_BAD);
+            refillPicker(gnss);
+        }
+        _mode = MODE_PICK;
         break;
     case MODE_SETTINGS:
         if (_sel == S_BACK) {
@@ -441,6 +470,10 @@ void Ui::draw(Gnss &gnss, Battery &bat, Links &links, Trip &trip)
         screenPosMenu(gnss);
     } else if (_mode == MODE_PICK) {
         screenPick(gnss);
+    } else if (_mode == MODE_PICK_ACT) {
+        screenPickAct();
+    } else if (_mode == MODE_PICK_DEL) {
+        screenPickDel();
     } else if (_mode != MODE_MAIN) {
         screenSettings();
     } else {
@@ -568,7 +601,7 @@ void Ui::statusBar(Gnss &gnss, Battery &bat, Links &links)
     text(3, 4, 1, col, b);
 
     // page dots (the settings screens keep the Settings dot lit)
-    uint8_t cur = _mode == MODE_MAIN ? _page : _mode == MODE_NAV ? P_NAV : _mode == MODE_POS || _mode == MODE_PICK ? _page : P_SET;
+    uint8_t cur = _mode == MODE_MAIN ? _page : _mode == MODE_NAV ? P_NAV : _mode == MODE_POS || _mode >= MODE_PICK ? _page : P_SET;
     int dx = pt ? W() - 3 - (PAGES * 8) + 4 : 70;
     int dy = pt ? 21 : 7;
     for (uint8_t i = 0; i < PAGES; i++)
@@ -1148,6 +1181,13 @@ void Ui::openPicker(Gnss &gnss)
     _mode = MODE_PICK;
 }
 
+void Ui::refillPicker(Gnss &gnss)
+{
+    uint16_t keep = _pickSel;
+    openPicker(gnss); // same ordering rules; opens in MODE_PICK
+    _pickSel = keep < _pickN ? keep : (_pickN ? (uint16_t)(_pickN - 1) : 0);
+}
+
 // "250 m NE": distance and direction from here, or "no fix"
 static void fmtTarget(char *out, size_t n, const NavSource::PickEntry &e, Gnss &gnss, bool imperial)
 {
@@ -1189,7 +1229,34 @@ void Ui::screenPick(Gnss &gnss)
     fmtTarget(b, sizeof b, e, gnss, _unit == 1);
     textCFit(xc, mid + 16, 2, C_FG, b);
     textCFit(xc, H() - 22, 1, C_DIM, "press: next");
-    textCFit(xc, H() - 11, 1, C_DIM, "hold: go there");
+    textCFit(xc, H() - 11, 1, C_DIM, "hold: options");
+}
+
+void Ui::screenPickAct()
+{
+    int top = portrait() ? 30 : 17;
+    int xc = W() / 2;
+    const NavSource::PickEntry &e = _pick[_pickSel < _pickN ? _pickSel : 0];
+    textC(xc, top + 4, 1, C_DIM, e.mark ? "MARK" : "WAYPOINT");
+    textCFit(xc, top + (portrait() ? 22 : 18), 2, e.mark ? C_OK : C_ACC, fold(e.name));
+    static const char *names[PA_ITEMS] = {"GO THERE", "DELETE", "BACK"};
+    textGC(xc, top + (H() - top) / 2 + 4, 3, _actSel == PA_DELETE ? C_BAD : C_FG, names[_actSel % PA_ITEMS]);
+    textCFit(xc, H() - 22, 1, C_DIM, "press: next");
+    textCFit(xc, H() - 11, 1, C_DIM, "hold: do it");
+}
+
+void Ui::screenPickDel()
+{
+    int top = portrait() ? 30 : 17;
+    int xc = W() / 2;
+    const NavSource::PickEntry &e = _pick[_pickSel < _pickN ? _pickSel : 0];
+    textC(xc, top + 4, 1, C_DIM, "DELETE?");
+    textCFit(xc, top + (portrait() ? 22 : 18), 2, e.mark ? C_OK : C_ACC, fold(e.name));
+    int vy = top + (H() - top) / 2 + 4;
+    textGC(xc, vy, 3, _confirm ? C_BAD : C_OK, _confirm ? "YES" : "NO");
+    cv->drawRoundRect(4, vy - 8, W() - 8, 40, 6, C_WARN);
+    textCFit(xc, H() - 22, 1, C_DIM, "press: NO / YES");
+    textCFit(xc, H() - 11, 1, C_DIM, _confirm ? "hold: DELETE" : "hold: cancel");
 }
 
 void Ui::screenPosMenu(Gnss &gnss)

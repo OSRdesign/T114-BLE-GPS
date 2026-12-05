@@ -311,6 +311,7 @@ def walk_north(c, steps, step_m=14.0, lat0=47.0, lon0=3.0, first=0):
 
 
 def track_section(c):
+    c.request(n.STREAM_SET, bytes([2]))   # events on: a client only hears about store changes when it asked
     # ---- mark here ----
     mark = lambda: c.request(0x7B, b"", check=False)
     n_wp = n.decode_wp_list(c.request(n.WP_LIST, n.wp_list())[1])[0]
@@ -325,7 +326,9 @@ def track_section(c):
     assert total == 2 and [w["id"] for w in lst] == [0x80000001, 0x80000002] and [w["name"] for w in lst] == ["Mark 1", "Mark 2"], lst
     assert abs(lst[0]["lat"] - 47.123456) < 1e-6 and abs(lst[0]["lon"] - 3.654321) < 1e-6 and lst[0]["alt"] == 100
     c.request(n.WP_DEL, n.wp_del(ids=[0x80000001]))
+    c.events.clear()
     mark()
+    advance(c, 200)
     names = [w["name"] for w in n.decode_wp_list(c.request(n.WP_LIST, n.wp_list())[1])[1]]
     assert names == ["Mark 2", "Mark 3"], names                          # numbers are not reused while a later one exists
     ev = [e for e in c.events if e["code"] == 10]
@@ -333,6 +336,22 @@ def track_section(c):
     for i in range(30):                                                  # fill the store: the mark is refused, nothing breaks
         c.request(n.WP_PUT, n.wp_put([wp(1000 + i)]), check=False)
     assert mark()[0] == 2, "store full"
+    c.request(n.WP_DEL, n.wp_del(everything=True))
+
+    # ---- the device deletes a waypoint itself (picker) ----
+    c.request(n.WP_PUT, n.wp_put([wp(21, 47.0, 3.0, "gone"), wp(22, 47.1, 3.1, "stays")]))
+    n_before = n.decode_wp_list(c.request(n.WP_LIST, n.wp_list())[1])[0]
+    c.events.clear()
+    assert c.request(0x7A, struct.pack("<I", 21), check=False)[0] == 0
+    assert c.request(0x7A, struct.pack("<I", 21), check=False)[0] == 1, "second time: unknown id"
+    advance(c, 200)
+    total, lst = n.decode_wp_list(c.request(n.WP_LIST, n.wp_list())[1])
+    assert total == n_before - 1 and [w["id"] for w in lst if w["id"] in (21, 22)] == [22]
+    assert [e for e in c.events if e["code"] == 10], "a delete on the device announces a store change"
+    status, body = c.request(0x7C, b"", check=False)   # the deletion was saved: it survives a reboot
+    assert status == 0
+    total2, lst2 = n.decode_wp_list(c.request(n.WP_LIST, n.wp_list())[1])
+    assert total2 == total and 21 not in [w["id"] for w in lst2]
     c.request(n.WP_DEL, n.wp_del(everything=True))
 
     # ---- track log ----

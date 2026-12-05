@@ -260,6 +260,14 @@ size_t pickOrder(const WaypointStore &s, bool haveFix, double lat, double lon, u
     return n;
 }
 
+bool Server::deleteWaypoint(uint32_t id)
+{
+    if (!store_.del(id)) return false;
+    dirty_ = true;
+    storeChanged();
+    return true;
+}
+
 bool Server::gotoWaypoint(uint32_t id, uint32_t nowMs)
 {
     const Waypoint *w = store_.find(id);

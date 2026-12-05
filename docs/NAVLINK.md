@@ -366,8 +366,10 @@ and driving. Legs longer than 200 km are rejected at upload.
 - **Go to from the device (0.8):** the position menu gains *LAST MARK* (shown with the mark's name, distance and direction) and
   *GO TO...* (when waypoints exist); a hold on the NAV page with no target opens the same picker. The picker lists every
   non-hidden waypoint: marks first (newest first), then the others nearest first when there is a fix, by name otherwise, computed
-  when it opens (`navlink::pickOrder`). Each entry shows distance and compass direction; press = next, hold = start (same as
-  `NAV_GOTO` by id, with the waypoint's own radius), last entry = back. Hidden waypoints (flag bit 0) are not offered.
+  when it opens (`navlink::pickOrder`). Each entry shows distance and compass direction; press = next, hold = the options of that
+  waypoint: **GO THERE** (same as `NAV_GOTO` by id, with the waypoint's own radius), **DELETE** (press toggles NO / YES, hold
+  confirms; saved like any change, event 10 tells a host; a navigation already running to it goes on, as with `WP_DEL`), **BACK**.
+  The last entry of the list is back. Hidden waypoints (flag bit 0) are not offered.
 - Settings: **Track log** (on / off) and **Clear track**. The trip page shows the number of logged points.
 
 ### 6.3 Storage
@@ -503,6 +505,7 @@ with BLE and USB as interchangeable transports, and a simulator that speaks the 
 | 0.6 (implemented, except WPL / RTE in) | LNS Navigation and Control Point, NMEA RMB / XTE / WPL out. WPL / RTE in is still open |
 | 0.7 (implemented) | "Mark here", track log in a 128 KB flash ring and export as GPX. The optional private flash store was dropped: the dedicated store of 0.5 already is that |
 | 0.8 (implemented) | Go to from the device: last mark shortcut and a waypoint picker |
+| 0.9 (implemented) | Delete a waypoint from the picker (options menu with confirmation) |
 | 1.0 | ESP32 port on the same protocol and engine (see `docs/ESP32-PORT.md`) |
 
 ## 11. Decisions to confirm

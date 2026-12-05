@@ -115,6 +115,8 @@ bool NavApp::lastMark(PickEntry &e)
 
 bool NavApp::gotoWaypoint(uint32_t id) { return _server->gotoWaypoint(id, millis()); }
 
+bool NavApp::deleteWaypoint(uint32_t id) { return _server->deleteWaypoint(id); }
+
 NavSource::MarkResult NavApp::markHere(char *name, size_t cap)
 {
     if (!_fixMs || millis() - _fixMs > 3000) return MARK_NO_FIX;

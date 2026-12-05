@@ -42,7 +42,7 @@ Main carousel (9 pages: position, navigate, speed, GNSS, time and sun, trip, lin
 | hold, settings page | open the settings carousel |
 | hold, position page | menu: mark here, go to last mark (once one exists), go to waypoint (once there are any), track log on / off, screen off, back |
 | hold, navigate page with a target | navigation menu: pause / resume, stop, back |
-| hold, navigate page without a target | waypoint picker: press = next, hold = go there |
+| hold, navigate page without a target | waypoint picker: press = next, hold = options for that waypoint (go there, delete, back) |
 | hold, other pages | screen off |
 
 Settings carousel (one screen per setting): **short** = next screen, **hold** = edit it.
@@ -147,7 +147,9 @@ time and altitude. The TRIP page shows how many points are logged. Details: `doc
 **Going to a waypoint from the device (since 0.8).** No host needed: *LAST MARK* in the POSITION menu starts navigation to
 the newest mark (the menu shows its name and distance), and *GO TO...* or a hold on the NAVIGATE page (when there is no
 target) opens a picker over every waypoint: marks first, newest first, then the rest nearest first (by name without a fix).
-Each entry shows the distance and direction from where you are. Press = next entry, hold = go there; the last entry is Back.
+Each entry shows the distance and direction from where you are. Press = next entry, hold = its options: *GO THERE*, *DELETE*
+(asks NO / YES, the deletion is saved at once and a connected host is told) or *BACK*; the last entry of the list is Back.
+Deleting a waypoint does not stop a navigation to it that is already running.
 
 ![Go to from the device](docs/renders/goto-landscape.png)
 

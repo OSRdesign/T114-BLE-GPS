@@ -27,7 +27,7 @@ for p in (gfx, tgp):
 
 work = tempfile.mkdtemp(prefix="t114render-")
 exe = os.path.join(work, "render.exe" if os.name == "nt" else "render")
-cmd = ["zig", "c++", "-std=c++17", "-O1", "-w", "-DARDUINO=100", '-DFW_VERSION="0.8.0"',
+cmd = ["zig", "c++", "-std=c++17", "-O1", "-w", "-DARDUINO=100", '-DFW_VERSION="0.9.0"',
        "-I", os.path.join(HERE, "shim"), "-I", os.path.join(ROOT, "src"), "-I", os.path.join(ROOT, "lib", "geo"), "-I", os.path.join(ROOT, "lib", "navcore"), "-I", gfx, "-I", tgp,
        os.path.join(HERE, "render.cpp"), os.path.join(ROOT, "src", "ui.cpp"), os.path.join(ROOT, "src", "gnss.cpp"), os.path.join(ROOT, "lib", "geo", "geo.cpp"), os.path.join(ROOT, "lib", "navcore", "nav.cpp"),
        os.path.join(gfx, "Adafruit_GFX.cpp"), os.path.join(tgp, "TinyGPS++.cpp"), "-o", exe]
@@ -111,9 +111,12 @@ mkl = [("mark_land_menu", "Hold on POSITION: menu"), ("mark_land_menu_track", "M
        ("land_05_trip", "TRIP page shows the log size")]
 montage(mkl, 5, os.path.join(OUT, "mark-landscape.png"), "Mark here and track log, landscape")
 pkl = [("pick_land_last", "Position menu: last mark and its distance"), ("pick_land_mark", "Picker: newest mark first"), ("pick_land_wp", "Then the other waypoints (nearest first with a fix)"),
-       ("pick_land_back", "Last entry: back"), ("pick_land_navpage", "NAVIGATE without a target: hold to pick")]
+       ("pick_land_back", "Last entry: back"), ("pick_land_navpage", "NAVIGATE without a target: hold to pick"),
+       ("pick_land_act", "Hold on a waypoint: options"), ("pick_land_act_del", "Delete"), ("pick_land_confirm", "Confirm: NO first"),
+       ("pick_land_confirm_yes", "Press: YES, hold deletes"), ("pick_land_deleted", "Deleted: the list is one shorter")]
 montage(pkl, 5, os.path.join(OUT, "goto-landscape.png"), "Go to from the device, landscape")
-pkp = [("pick_port_last", "Last mark"), ("pick_port_mark", "Picker"), ("pick_port_wp", "Waypoint"), ("pick_port_navpage", "NAVIGATE page")]
-montage(pkp, 4, os.path.join(OUT, "goto-portrait.png"), "Go to from the device, portrait")
+pkp = [("pick_port_last", "Last mark"), ("pick_port_mark", "Picker"), ("pick_port_act", "Options"), ("pick_port_confirm_yes", "Confirm delete"),
+       ("pick_port_deleted", "Deleted"), ("pick_port_navpage", "NAVIGATE page")]
+montage(pkp, 6, os.path.join(OUT, "goto-portrait.png"), "Go to from the device, portrait")
 mkp = [("mark_port_menu", "Menu"), ("mark_port_menu_track", "Track log switch"), ("mark_port_toast", "Marked"), ("mark_port_nofix", "No fix")]
 montage(mkp, 4, os.path.join(OUT, "mark-portrait.png"), "Mark here and track log, portrait")

@@ -34,6 +34,7 @@ public:
     uint16_t pickList(PickEntry *out, uint16_t cap, bool haveFix, double lat, double lon) override;
     bool lastMark(PickEntry &e) override;
     bool gotoWaypoint(uint32_t id) override;
+    bool deleteWaypoint(uint32_t id) override;
 
     bool arrivedRecently(uint32_t ms) const; // for the LED
     size_t waypointCount() const { return _store.count(); }
