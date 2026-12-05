@@ -19,11 +19,13 @@ static BLEService lns(0x1819);
 static BLECharacteristic lnFeature(0x2A6A);   // LN Feature, read
 static BLECharacteristic lnLocSpeed(0x2A67);  // Location and Speed, notify
 static BLECharacteristic lnPosQuality(0x2A69); // Position Quality, read + notify
+static BLECharacteristic lnNavigation(0x2A68); // Navigation, notify
+static BLECharacteristic lnControl(0x2A6B);    // LN Control Point, write + indicate
 
-// LN Feature bits: 0 speed, 2 location, 3 elevation, 4 heading, 6 UTC time,
+// LN Feature bits: 7 remaining distance, 9 ETA (guidance), 0 speed, 2 location, 3 elevation, 4 heading, 6 UTC time,
 // 10 beacons in solution, 11 beacons in view, 15 HDOP, 20 position status.
 static const uint32_t LN_FEATURES = (1u << 0) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 6) | (1u << 10) | (1u << 11) |
-                                    (1u << 15) | (1u << 20);
+                                    (1u << 15) | (1u << 20) | (1u << 7) | (1u << 9);
 
 // NavLink service (docs/NAVLINK.md): RX written by the host, TX notified to it. UUID base 62d85b40-fb67-4348-9685-fee25e6a00xx,
 // stored least significant byte first.
@@ -50,6 +52,22 @@ static void onNavWrite(uint16_t conn, BLECharacteristic *chr, uint8_t *data, uin
         s_navFifo[s_navHead] = data[i];
         s_navHead = next;
     }
+}
+
+// LN Control Point: one request waits here for the main loop (written in the BLE callback task).
+static uint8_t s_lnReq[20];
+static volatile uint8_t s_lnReqLen = 0;
+static volatile bool s_lnReqPending = false;
+
+static void onLnControlWrite(uint16_t conn, BLECharacteristic *chr, uint8_t *data, uint16_t len)
+{
+    (void)conn;
+    (void)chr;
+    if (s_lnReqPending) return; // one procedure at a time: the next write is dropped
+    if (len > sizeof s_lnReq) len = sizeof s_lnReq;
+    memcpy(s_lnReq, data, len);
+    s_lnReqLen = (uint8_t)len;
+    s_lnReqPending = true;
 }
 
 // ---- pairing state, written from the BLE callbacks, read from the main loop ----------
@@ -193,6 +211,39 @@ void Links::beginLns()
     lnPosQuality.begin();
     uint8_t q0[5] = {0x00, 0x00, 0, 0, 0}; // flags = 0: nothing present yet
     lnPosQuality.write(q0, 2);
+
+    // Guidance: values and procedures need an authenticated link (the read permission also guards the CCCD).
+    lnNavigation.setProperties(CHR_PROPS_NOTIFY);
+    lnNavigation.setPermission(SECMODE_ENC_WITH_MITM, SECMODE_NO_ACCESS);
+    lnNavigation.setMaxLen(16);
+    lnNavigation.begin();
+
+    lnControl.setProperties(CHR_PROPS_WRITE | CHR_PROPS_INDICATE);
+    lnControl.setPermission(SECMODE_ENC_WITH_MITM, SECMODE_ENC_WITH_MITM);
+    lnControl.setMaxLen(20);
+    lnControl.setWriteCallback(onLnControlWrite, true);
+    lnControl.begin();
+}
+
+void Links::notifyLnsNavigation(const uint8_t *v, size_t len)
+{
+    if (!Bluefruit.connected() || !dataAllowed() || !lnNavigation.notifyEnabled()) return;
+    lnNavigation.notify(v, (uint16_t)len);
+}
+
+bool Links::lnsTakeRequest(uint8_t *buf, size_t &len)
+{
+    if (!s_lnReqPending) return false;
+    len = s_lnReqLen;
+    memcpy(buf, s_lnReq, len);
+    s_lnReqPending = false;
+    return true;
+}
+
+void Links::lnsRespond(const uint8_t *v, size_t len)
+{
+    if (!Bluefruit.connected() || !dataAllowed() || !lnControl.indicateEnabled()) return;
+    lnControl.indicate(v, (uint16_t)len);
 }
 
 void Links::beginNav()

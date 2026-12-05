@@ -85,6 +85,7 @@ struct State {
     uint16_t radiusM = 0; // arrival radius of the target, 0 = default
     char name[25] = "";  // goto: target name; route: route name
     char label[13] = ""; // route: label of the target point
+    char prevLabel[13] = ""; // route: label of the point before it (the leg starts there), empty for the first
     bool loop = false, reversed = false;
     uint16_t corridorM = 0; // effective corridor of the route
     bool haveFix = false;      // distance and bearing are valid
@@ -116,6 +117,7 @@ public:
     bool previous(uint32_t nowMs);
     bool restart(uint32_t nowMs);  // back to the first point
     bool reverseRoute(uint32_t nowMs); // walk it the other way, from the leg nearest to the next fix
+    bool nearest(uint32_t nowMs);      // rejoin the route at the leg nearest to the next fix
     void stop(uint32_t nowMs);
     bool pause();  // false when there is nothing to pause
     bool resume(uint32_t nowMs);

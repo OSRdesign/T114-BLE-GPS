@@ -4,6 +4,8 @@
 #include "links.h"
 #include "navsource.h"
 #include "navlink.h"
+#include "lnsnav.h"
+#include "navnmea.h"
 
 // Glue between the GNSS, the navigation engine, the NavLink protocol server and the two transports (USB, BLE),
 // plus persistence of waypoints, settings and the active target in the internal flash.
@@ -34,6 +36,9 @@ private:
     void load();
     bool saveNow();   // streams the whole state into the other flash slot, then re-points the route index into it
     void pumpChannel(uint8_t ch, Links &links, uint32_t now);
+    void pumpGuidance(Gnss &gnss, Links &links, uint32_t now); // NMEA RMB/XTE/WPL, LNS Navigation, LN Control Point
+    friend struct LnsHostImpl;
+    uint32_t _guideMs = 0;
 
     navlink::WaypointStore _store;
     // routes live in flash and are read in place; see RouteStore

@@ -13,6 +13,10 @@ public:
     void sendNmea(const char *line, size_t len);      // forward one valid NMEA line (UART service)
     void updateLns(Gnss &gnss);                       // 1 Hz LNS notifications
     void setBattery(uint8_t pct);
+    // LNS guidance: Navigation (0x2A68) notification and LN Control Point (0x2A6B), authenticated link only.
+    void notifyLnsNavigation(const uint8_t *v, size_t len);
+    bool lnsTakeRequest(uint8_t *buf, size_t &len);   // a control point write waiting to be handled
+    void lnsRespond(const uint8_t *v, size_t len);    // indicate the response
     void shutdown();                                  // stop advertising, drop the client
     void clearBonds();                                // forget every paired device
 

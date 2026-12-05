@@ -181,6 +181,12 @@ void Engine::setTarget()
     st_.targetLon = p.lon / 1e7;
     strncpy(st_.label, p.label, 12);
     st_.label[12] = 0;
+    if (st_.leg > 0) {
+        strncpy(st_.prevLabel, pt((uint16_t)(st_.leg - 1)).label, 12);
+        st_.prevLabel[12] = 0;
+    } else {
+        st_.prevLabel[0] = 0;
+    }
     st_.radiusM = 0;
 }
 
@@ -279,6 +285,15 @@ bool Engine::reverseRoute(uint32_t)
     buildRemaining();
     st_.offRoute = false;
     advanceTo(0, false);
+    pendingNearest_ = true;
+    return true;
+}
+
+bool Engine::nearest(uint32_t)
+{
+    if (!st_.active || st_.mode != MODE_ROUTE) return false;
+    advanceTo(st_.leg, false);
+    st_.offRoute = false;
     pendingNearest_ = true;
     return true;
 }

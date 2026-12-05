@@ -400,6 +400,14 @@ supported". It requires the same authenticated link as NavLink (it changes state
 range, bearing), `XTE`, and `WPL` for the current target, so OpenCPN-class software and gpsd clients show it. A
 later step may also **accept** `WPL` and `RTE` on USB as a compatibility input.
 
+**Implemented in 0.6** (`lib/navlink/lnsnav.*`, `navnmea.*`). Details the sections above leave open:
+
+- Navigation Control parameter values (Nordic SDK): 0 stop, 1 start (resume, or restart a route), 2 pause, 3 continue, 4 skip waypoint, 5 nearest waypoint (rejoin the route at the leg nearest to the next fix). Response code values: 1 success, 2 op code not supported, 3 invalid parameter, 4 operation failed.
+- Response layouts are **not confirmed against the SIG spec**: Request Number of Routes answers `20 04 01 <u16 count>`; Request Name of Route (route numbers are 1 based) answers `20 05 01 <UTF-8 name>`, cut to fit the 20 byte indication. Select Route starts the route from its first point.
+- The Navigation value and the NMEA sentences are only produced while a target is active and not paused (NMEA: also not while GPS is lost for the fix fields, which are then empty with status V). Position status is none / ok / last known.
+- NMEA: talker `GP`, 1 Hz, sent on USB and Nordic UART with the other sentences. `WPL` and `RMB` always; `XTE` on a route leg after the first. Names are reduced to ASCII with accents removed, no space or reserved characters, shortened if a sentence would pass 82 characters. Cross-track is in nautical miles, clipped to 9.99; the steer letter is the direction to steer back to the line.
+- Both characteristics need an authenticated link like NavLink; the control point replies by indication.
+
 ## 8. Host side
 
 ### 8.1 GPX to NavLink
@@ -457,7 +465,7 @@ with BLE and USB as interchangeable transports, and a simulator that speaks the 
 |---|---|
 | 0.4 (implemented: waypoints, go to, NAV page, events, CLI with GPX waypoints; route types answer UNKNOWN_TYPE until 0.5) | Split portable code into `lib/` (geo, nav, protocol), NavLink service on BLE and USB, waypoints, go to, NAV page, events, reference CLI with GPX import |
 | 0.5 (implemented) | Routes (upload, list, read, follow, controls), cross-track, off-route and distance alerts, a dedicated 320 KB flash store, UTF-8 names on screen. Deck Atlas integration is up to the host |
-| 0.6 | LNS Navigation and Control Point, NMEA RMB / XTE / WPL out, WPL / RTE in |
+| 0.6 (implemented, except WPL / RTE in) | LNS Navigation and Control Point, NMEA RMB / XTE / WPL out. WPL / RTE in is still open |
 | 0.7 | "Mark here", track log in flash and export as GPX, optional private flash store on the T114 |
 | 1.0 | ESP32 port on the same protocol and engine (see `docs/ESP32-PORT.md`) |
 

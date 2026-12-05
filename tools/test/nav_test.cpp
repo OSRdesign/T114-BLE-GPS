@@ -6,9 +6,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <string>
 #include <vector>
 #include "nav.h"
 #include "navlink.h"
+#include "navnmea.h"
+#include "lnsnav.h"
 
 static int failures = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); failures++; } } while (0)
@@ -602,6 +605,209 @@ static void testRoutePersistence()
     }
 }
 
+// ---- NMEA output and LNS ----
+static nav::State makeState(int argc, char **argv, int from)
+{
+    nav::State st;
+    st.active = true;
+    st.mode = nav::MODE_GOTO;
+    st.legs = 1;
+    st.haveFix = true;
+    st.gpsOk = true;
+    for (int i = from; i < argc; i++) {
+        char *eq = strchr(argv[i], '=');
+        if (!eq) continue;
+        std::string k(argv[i], eq - argv[i]);
+        const char *v = eq + 1;
+        if (k == "lat") st.targetLat = atof(v);
+        else if (k == "lon") st.targetLon = atof(v);
+        else if (k == "brg") st.bearingDeg = (float)atof(v);
+        else if (k == "hdg") { st.headingKnown = st.headingFresh = atof(v) >= 0; st.headingDeg = (float)atof(v); }
+        else if (k == "spd") st.speedMs = (float)atof(v);
+        else if (k == "dist") st.distanceDm = (uint32_t)atoll(v);
+        else if (k == "xte") st.xteCm = atoi(v);
+        else if (k == "leg") st.leg = (uint16_t)atoi(v);
+        else if (k == "legs") st.legs = (uint16_t)atoi(v);
+        else if (k == "mode") st.mode = (nav::Mode)atoi(v);
+        else if (k == "arrived") st.arrived = atoi(v) != 0;
+        else if (k == "gps") st.gpsOk = atoi(v) != 0;
+        else if (k == "fix") st.haveFix = atoi(v) != 0;
+        else if (k == "paused") st.paused = atoi(v) != 0;
+        else if (k == "name") strncpy(st.name, v, 24);
+        else if (k == "namehex" || k == "labelhex" || k == "prevhex") { // the same, as hex bytes (arguments cannot carry UTF-8 on Windows)
+            char *dst = k == "namehex" ? st.name : k == "labelhex" ? st.label : st.prevLabel;
+            size_t cap = k == "namehex" ? 24 : 12, n = 0;
+            for (const char *h = v; h[0] && h[1] && n < cap; h += 2, n++) { char t[3] = {h[0], h[1], 0}; dst[n] = (char)strtol(t, nullptr, 16); }
+            dst[n] = 0;
+        }
+        else if (k == "label") strncpy(st.label, v, 12);
+        else if (k == "prev") strncpy(st.prevLabel, v, 12);
+        else if (k == "rem") st.remainingM = (uint32_t)atoll(v);
+        else if (k == "eta") st.etaS = (uint32_t)atoll(v);
+    }
+    return st;
+}
+
+static bool startsWith(const char *s, const char *prefix) { return strncmp(s, prefix, strlen(prefix)) == 0; }
+
+static void testNmeaAndLns()
+{
+    CHECK(navlink::nmeaChecksum("GPGLL,4916.45,N,12311.12,W,225444,A", 35) == 0x31); // the textbook example
+    char id[32];
+    CHECK(navlink::nmeaId("Tour Eiffel", id, 12) == 11 && strcmp(id, "Tour_Eiffel") == 0);
+    CHECK(navlink::nmeaId("Caf\xC3\xA9 d'\xC3\x89t\xC3\xA9, \xC5\x93uvre*!", id, 30) == 20 && strcmp(id, "Cafe_d'Ete__oeuvre__") == 0);
+    CHECK(navlink::nmeaId("\xF0\x9F\x8E\xAD", id, 8) == 1 && strcmp(id, "_") == 0);
+    CHECK(navlink::nmeaId("abcdefghijklmnop", id, 5) == 5 && strcmp(id, "abcde") == 0);
+
+    navlink::NavNmea n;
+    nav::State st;
+    CHECK(navlink::buildNavNmea(st, n) == 0); // no target
+    const char *a[] = {"x", "lat=48.8584", "lon=2.2945", "brg=254.0", "hdg=240", "spd=1.5", "dist=18520", "name=Tour Eiffel"};
+    st = makeState(8, (char **)a, 1);
+    CHECK(navlink::buildNavNmea(st, n) == 2);
+    CHECK(startsWith(n.line[0], "$GPWPL,4851.5040,N,00217.6700,E,Tour_Eiffel*"));
+    CHECK(startsWith(n.line[1], "$GPRMB,A,,,,Tour_Eiffel,4851.5040,N,00217.6700,E,1.00,254.0,2.8,V,A*"));
+    for (size_t i = 0; i < n.count; i++) { // checksums are right and the lines respect the limit
+        const char *l = n.line[i];
+        const char *star = strchr(l, '*');
+        CHECK(l[0] == '$' && star && n.len[i] == strlen(l) && n.len[i] <= 82 && l[n.len[i] - 2] == '\r' && l[n.len[i] - 1] == '\n');
+        unsigned cs = 0;
+        sscanf(star + 1, "%2x", &cs);
+        CHECK(navlink::nmeaChecksum(l + 1, star - l - 1) == cs);
+    }
+    // route leg: XTE sentence, origin ID, steer direction (right of the line -> steer left)
+    const char *b[] = {"x", "lat=-33.8568", "lon=-151.2153", "mode=2", "leg=3", "legs=7", "label=Lookout", "prev=Pont", "xte=7500", "brg=10", "dist=500", "hdg=-1"};
+    st = makeState(12, (char **)b, 1);
+    CHECK(navlink::buildNavNmea(st, n) == 3);
+    CHECK(startsWith(n.line[1], "$GPRMB,A,0.04,L,Pont,Lookout,3351.4080,S,15112.9180,W,0.03,10.0,,V,A*"));
+    CHECK(startsWith(n.line[2], "$GPXTE,A,A,0.04,L,N,A*"));
+    st.xteCm = -100000; // far to the left: clipped to 9.99 nm, steer right
+    navlink::buildNavNmea(st, n);
+    CHECK(startsWith(n.line[2], "$GPXTE,A,A,0.54,R,N,A*"));
+    st.xteCm = 0x7FFFFFF;
+    navlink::buildNavNmea(st, n);
+    CHECK(startsWith(n.line[2], "$GPXTE,A,A,9.99,L,N,A*"));
+    // the first leg has no line to be off: no XTE
+    st.leg = 0; st.label[0] = 0; st.prevLabel[0] = 0;
+    CHECK(navlink::buildNavNmea(st, n) == 2 && strstr(n.line[1], ",WP1,") != nullptr);
+    // no fix: RMB with the warning flag and no figures
+    st.haveFix = false;
+    CHECK(navlink::buildNavNmea(st, n) == 2 && startsWith(n.line[1], "$GPRMB,V,,,,WP1,") && strstr(n.line[1], ",V,N*") != nullptr);
+    st.paused = true;
+    CHECK(navlink::buildNavNmea(st, n) == 0);
+    // arrival flag
+    st = makeState(8, (char **)a, 1);
+    st.arrived = true;
+    navlink::buildNavNmea(st, n);
+    CHECK(strstr(n.line[1], ",A,A*") != nullptr);
+    // very long names shrink so the sentence still fits 82 characters
+    const char *c[] = {"x", "lat=-33.8568", "lon=-151.2153", "mode=2", "leg=1", "legs=3", "label=ABCDEFGHIJKL", "prev=MNOPQRSTUVWX", "xte=100", "brg=359.9", "dist=99999999", "hdg=359"};
+    st = makeState(12, (char **)c, 1);
+    CHECK(navlink::buildNavNmea(st, n) == 3 && n.len[1] <= 82 && n.len[0] <= 82);
+
+    // ---- UTC arithmetic ----
+    navlink::UtcTime t;
+    t.valid = true; t.year = 2024; t.month = 2; t.day = 28; t.hour = 23; t.minute = 59; t.second = 59;
+    navlink::UtcTime r = navlink::utcAdd(t, 2);
+    CHECK(r.year == 2024 && r.month == 2 && r.day == 29 && r.hour == 0 && r.minute == 0 && r.second == 1);
+    t.year = 2023; t.month = 12; t.day = 31;
+    r = navlink::utcAdd(t, 1);
+    CHECK(r.year == 2024 && r.month == 1 && r.day == 1 && r.hour == 0 && r.second == 0);
+    t.valid = false;
+    CHECK(!navlink::utcAdd(t, 5).valid);
+
+    // ---- Navigation characteristic ----
+    nav::State ns;
+    ns.active = true; ns.mode = nav::MODE_GOTO; ns.legs = 1; ns.haveFix = true; ns.gpsOk = true;
+    ns.bearingDeg = 123.45f; ns.headingKnown = ns.headingFresh = true; ns.headingDeg = 200.0f;
+    ns.remainingM = 1234; ns.etaS = 90;
+    navlink::UtcTime now;
+    now.valid = true; now.year = 2026; now.month = 12; now.day = 5; now.hour = 10; now.minute = 0; now.second = 0;
+    uint8_t buf[32];
+    size_t len = navlink::encodeLnsNavigation(ns, now, buf, sizeof buf);
+    const uint8_t want[] = {0x4D, 0x00, 0x39, 0x30, 0x20, 0x4E, 0x34, 0x30, 0x00, 0xEA, 0x07, 0x0C, 0x05, 0x0A, 0x01, 0x1E};
+    CHECK(len == sizeof want && memcmp(buf, want, len) == 0);
+    ns.etaS = nav::kEtaUnknown; // no ETA field, flag clear
+    len = navlink::encodeLnsNavigation(ns, now, buf, sizeof buf);
+    CHECK(len == 9 && buf[0] == 0x49);
+    ns.arrived = true;
+    len = navlink::encodeLnsNavigation(ns, now, buf, sizeof buf);
+    CHECK((buf[1] & 1) == 1); // destination reached (bit 8)
+    ns.mode = nav::MODE_ROUTE; ns.leg = 1; ns.legs = 4; // an intermediate point reached: bit 7, indicator "to waypoint"
+    len = navlink::encodeLnsNavigation(ns, now, buf, sizeof buf);
+    CHECK((buf[0] & 0x80) && !(buf[0] & 0x40) && !(buf[1] & 1));
+    ns.gpsOk = false;
+    len = navlink::encodeLnsNavigation(ns, now, buf, sizeof buf);
+    CHECK(((buf[0] >> 3) & 3) == 3); // last known position
+    ns.haveFix = false;
+    len = navlink::encodeLnsNavigation(ns, now, buf, sizeof buf);
+    CHECK(((buf[0] >> 3) & 3) == 0 && !(buf[0] & 1) && len == 6);
+    ns.active = false;
+    CHECK(navlink::encodeLnsNavigation(ns, now, buf, sizeof buf) == 0);
+    ns.active = true; ns.haveFix = true; ns.gpsOk = true; ns.remainingM = 5000000; // beyond 24 bits of 0.1 m: saturates
+    len = navlink::encodeLnsNavigation(ns, now, buf, sizeof buf);
+    CHECK(buf[6] == 0xFF && buf[7] == 0xFF && buf[8] == 0xFF);
+
+    // ---- LN Control Point ----
+    struct Host : navlink::LnsHost {
+        int calls[8] = {0};
+        bool ok = true;
+        uint16_t routeCount() override { return 3; }
+        bool routeName(uint16_t i, char *out, size_t cap) override { snprintf(out, cap, i == 1 ? "Sentier des Cr\xC3\xAAtes d'\xC3\x89t\xC3\xA9 tres long" : "R%u", i + 1); return true; }
+        bool selectRoute(uint16_t i) override { calls[6] = i + 1; return ok; }
+        bool navStop() override { calls[0]++; return ok; }
+        bool navStart() override { calls[1]++; return ok; }
+        bool navPause() override { calls[2]++; return ok; }
+        bool navContinue() override { calls[3]++; return ok; }
+        bool navSkip() override { calls[4]++; return ok; }
+        bool navNearest() override { calls[5]++; return ok; }
+    } host;
+    uint8_t rq[8], rs[32];
+    auto ask = [&](std::initializer_list<uint8_t> bytes, size_t maxResp = 20) {
+        size_t k = 0;
+        for (uint8_t b : bytes) rq[k++] = b;
+        return navlink::lnsControlPoint(rq, k, host, rs, maxResp);
+    };
+    size_t r1 = ask({0x04});
+    CHECK(r1 == 5 && rs[0] == 0x20 && rs[1] == 0x04 && rs[2] == 1 && rs[3] == 3 && rs[4] == 0);
+    r1 = ask({0x05, 0x01, 0x00});
+    CHECK(r1 == 3 + 2 && rs[2] == 1 && memcmp(rs + 3, "R1", 2) == 0);
+    r1 = ask({0x05, 0x02, 0x00}); // long UTF-8 name, response limited to 20 bytes: cut on a character boundary
+    CHECK(r1 <= 20 && r1 > 3 && rs[2] == 1);
+    for (size_t i = 3; i < r1; i++) CHECK(!((uint8_t)rs[i] >= 0x80 && i + 1 == r1 && ((uint8_t)rs[i] & 0xC0) != 0x80 && ((uint8_t)rs[i] >= 0xC0)));
+    r1 = ask({0x05, 0x00, 0x00});
+    CHECK(r1 == 3 && rs[2] == 3);
+    r1 = ask({0x05, 0x04, 0x00});
+    CHECK(r1 == 3 && rs[2] == 3);
+    r1 = ask({0x06, 0x03, 0x00});
+    CHECK(r1 == 3 && rs[2] == 1 && host.calls[6] == 3);
+    host.ok = false;
+    r1 = ask({0x06, 0x01, 0x00});
+    CHECK(rs[2] == 4);
+    host.ok = true;
+    r1 = ask({0x06, 0x09, 0x00});
+    CHECK(rs[2] == 3);
+    for (uint8_t cmd = 0; cmd <= 5; cmd++) {
+        r1 = ask({0x03, cmd});
+        CHECK(r1 == 3 && rs[0] == 0x20 && rs[1] == 0x03 && rs[2] == 1 && host.calls[cmd] == 1);
+    }
+    host.ok = false;
+    r1 = ask({0x03, 0x04});
+    CHECK(rs[2] == 4);
+    r1 = ask({0x03, 0x06});
+    CHECK(rs[2] == 3);
+    r1 = ask({0x03});
+    CHECK(rs[2] == 3);
+    for (uint8_t op : {0x01, 0x02, 0x07, 0x08, 0x20, 0x55}) {
+        r1 = ask({op, 0, 0, 0});
+        CHECK(r1 == 3 && rs[0] == 0x20 && rs[1] == op && rs[2] == 2);
+    }
+    r1 = navlink::lnsControlPoint(rq, 0, host, rs, 20); // empty write
+    CHECK(r1 == 3 && rs[2] == 2);
+    r1 = ask({0x04, 0x00});
+    CHECK(rs[2] == 3); // extra bytes
+}
+
 static void testWriterReader()
 {
     uint8_t b[8];
@@ -679,6 +885,21 @@ int main(int argc, char **argv)
         printf("%.9f %.9f\n", xt, at);
         return 0;
     }
+    if (argc >= 2 && !strcmp(argv[1], "nmea")) {
+        nav::State st = makeState(argc, argv, 2);
+        navlink::NavNmea n;
+        navlink::buildNavNmea(st, n);
+        for (size_t i = 0; i < n.count; i++) fputs(n.line[i], stdout);
+        return 0;
+    }
+    if (argc == 9 && !strcmp(argv[1], "utc")) { // y m d h mi s seconds -> "y m d h mi s"
+        navlink::UtcTime t;
+        t.valid = true; t.year = (uint16_t)atoi(argv[2]); t.month = (uint8_t)atoi(argv[3]); t.day = (uint8_t)atoi(argv[4]);
+        t.hour = (uint8_t)atoi(argv[5]); t.minute = (uint8_t)atoi(argv[6]); t.second = (uint8_t)atoi(argv[7]);
+        navlink::UtcTime r = navlink::utcAdd(t, (uint32_t)atoll(argv[8]));
+        printf("%u %u %u %u %u %u\n", r.year, r.month, r.day, r.hour, r.minute, r.second);
+        return 0;
+    }
     srand(12345);
     testGeodesy();
     testGotoWalk();
@@ -690,6 +911,7 @@ int main(int argc, char **argv)
     testStorePersistence();
     testRouteFollowing();
     testRoutePersistence();
+    testNmeaAndLns();
     testWriterReader();
     testFraming();
     if (failures) { printf("%d check(s) failed\n", failures); return 1; }

@@ -121,13 +121,18 @@ Not in LNS: per-satellite data, VDOP, fix mode details. Use the Nordic UART serv
 addresses, one per mode; clients cache the GATT table per address, so a device that was paired or
 cached with an older version simply shows up as a new one.
 
-## Navigation (NavLink, since 0.4; routes since 0.5)
+## Navigation (NavLink, since 0.4; routes since 0.5; LNS and NMEA guidance since 0.6)
 A host (Deck Atlas, a phone app, or the CLI) sends waypoints and a "go to" over USB or Bluetooth; the NAVIGATE page
 shows an arrow (direction of travel up while moving, north up when standing), distance, bearing and ETA, with
 distance alerts and an arrival banner. Since 0.5 it also follows **routes** (GPX `rte`, or a `trk` simplified to fit): the
 NAV page shows the point being walked to, the distance left, a cross-track bar and an off-route warning, and the hold menu
 gets next point, previous point and reverse. Up to 128 waypoints and 16 routes of 1000 points are kept in a dedicated
 flash region that survives firmware updates.
+
+Since 0.6, while a target is active (and not paused) the device also emits NMEA `WPL`, `RMB` and `XTE` once a second on USB
+and Nordic UART, and on a paired Bluetooth link the standard LNS **Navigation** characteristic (bearing, remaining distance,
+ETA) plus a subset of the **LN Control Point** (start, stop, pause, continue, skip, nearest, list and select routes), so
+OpenCPN-class software and LNS clients can show and steer it without knowing NavLink. See `docs/NAVLINK.md` section 7.
 
 ![Route following, landscape](docs/renders/route-landscape.png)
 

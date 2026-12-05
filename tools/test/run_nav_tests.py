@@ -11,7 +11,7 @@ T = os.path.join(ROOT, "tools", "test")
 ext = ".exe" if os.name == "nt" else ""
 out = tempfile.mkdtemp(prefix="navtest-")
 inc = ["-I", os.path.join(ROOT, "lib", "navcore"), "-I", os.path.join(ROOT, "lib", "navlink")]
-libs = [os.path.join(ROOT, "lib", "navcore", "nav.cpp"), os.path.join(ROOT, "lib", "navlink", "navlink.cpp")]
+libs = [os.path.join(ROOT, "lib", "navcore", "nav.cpp")] + [os.path.join(ROOT, "lib", "navlink", f) for f in ("navlink.cpp", "navnmea.cpp", "lnsnav.cpp")]
 
 
 def build(name):
@@ -81,6 +81,11 @@ print("distance vs n-vector: worst difference %.6f m over 500 pairs" % worst_d)
 print("bearing vs n-vector: worst difference %.6f deg" % worst_b)
 print("cross-track vs n-vector: worst difference %.4f m, along-track %.4f m over 500 cases" % (worst_x, worst_a))
 assert worst_d < 0.01 and worst_b < 1e-6 and worst_x < 0.01 and worst_a < 0.01, "geodesy cross-check failed"
+
+# NMEA sentences and UTC arithmetic against independent implementations
+sys.path.insert(0, T)
+import nmea_oracle
+nmea_oracle.run(nav_test)
 
 env = dict(os.environ, NAVLINK_SIM=sim)
 sys.exit(subprocess.call([sys.executable, os.path.join(T, "navlink_e2e_test.py")], env=env))

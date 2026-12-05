@@ -146,6 +146,90 @@ void NavApp::stopNav()
     _server->markDirty();
 }
 
+struct LnsHostImpl : navlink::LnsHost {
+    NavApp &a;
+    explicit LnsHostImpl(NavApp &app) : a(app) {}
+    uint16_t routeCount() override { return (uint16_t)g_routes.count(); }
+    bool routeName(uint16_t i, char *out, size_t cap) override
+    {
+        const navlink::RouteInfo *r = g_routes.at(i);
+        if (!r) return false;
+        strncpy(out, r->name, cap - 1);
+        out[cap - 1] = 0;
+        return true;
+    }
+    bool selectRoute(uint16_t i) override
+    {
+        const navlink::RouteInfo *r = g_routes.at(i);
+        if (!r) return false;
+        bool ok = a._engine.startRoute(r->id, r->name, r->corridor, (r->flags & 1) != 0, navlink::StoredPoints(*r), false,
+                                       nav::START_FIRST, 0, millis());
+        if (ok) a._server->markDirty();
+        return ok;
+    }
+    bool navStop() override
+    {
+        if (!a._engine.state().active) return false;
+        a.stopNav();
+        return true;
+    }
+    bool navStart() override
+    {
+        const nav::State &s = a._engine.state();
+        if (!s.active) return false;
+        if (s.paused) return a.resumeNav();
+        if (s.mode != nav::MODE_ROUTE) return true;
+        bool ok = a._engine.restart(millis());
+        if (ok) a._server->markDirty();
+        return ok;
+    }
+    bool navPause() override { return a.pauseNav(); }
+    bool navContinue() override { return a.resumeNav(); }
+    bool navSkip() override { return a.nextPoint(); }
+    bool navNearest() override
+    {
+        bool ok = a._engine.nearest(millis());
+        if (ok) a._server->markDirty();
+        return ok;
+    }
+};
+
+void NavApp::pumpGuidance(Gnss &gnss, Links &links, uint32_t now)
+{
+    uint8_t req[20], resp[20];
+    size_t len = 0;
+    if (links.lnsTakeRequest(req, len)) {
+        LnsHostImpl host(*this);
+        size_t n = navlink::lnsControlPoint(req, len, host, resp, sizeof resp);
+        if (n) links.lnsRespond(resp, n);
+    }
+
+    if (now - _guideMs < 1000) return;
+    _guideMs = now;
+    const nav::State &st = _engine.state();
+    if (!st.active) return;
+
+    navlink::NavNmea n;
+    if (navlink::buildNavNmea(st, n)) {
+        for (size_t i = 0; i < n.count; i++) links.sendNmea(n.line[i], n.len[i]);
+    }
+
+    TinyGPSPlus &g = gnss.gps;
+    navlink::UtcTime t;
+    if (g.date.isValid() && g.time.isValid() && g.date.year() > 2000) {
+        t.valid = true;
+        t.year = g.date.year();
+        t.month = g.date.month();
+        t.day = g.date.day();
+        t.hour = g.time.hour();
+        t.minute = g.time.minute();
+        t.second = g.time.second();
+    }
+    uint8_t v[navlink::kLnsNavMax];
+    size_t vl = navlink::encodeLnsNavigation(st, t, v, sizeof v);
+    if (vl) links.notifyLnsNavigation(v, vl);
+}
+
 void NavApp::pumpChannel(uint8_t ch, Links &links, uint32_t now)
 {
     uint8_t buf[128];
@@ -198,6 +282,8 @@ void NavApp::update(Gnss &gnss, Links &links)
         f.ms = now;
         _engine.update(f);
     }
+
+    pumpGuidance(gnss, links, now);
 
     nav::Event ev;
     while (_engine.popEvent(ev)) {
