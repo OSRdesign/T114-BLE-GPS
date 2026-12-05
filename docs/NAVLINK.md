@@ -1,0 +1,471 @@
+# NavLink: sending waypoints and routes to the T114 (and its ESP32 sibling)
+
+Status: design, protocol version 1, not implemented in the firmware yet. The reference codec
+(`tools/navlink/navlink.py`) and its tests (`python tools/test/navlink_test.py`) exist; every byte
+example below was produced by that codec.
+
+## 1. What we want
+
+1. A host (Deck Atlas on the cyberdeck, or a phone app) that today only **reads** NMEA and LNS can also
+   **send**: waypoints, routes (from GPX), "go to here", start / stop / skip.
+2. The device then guides: bearing arrow, distance, cross-track error, ETA, and alerts
+   (waypoint reached, off route, approaching).
+3. The same protocol and the same navigation code run on the T114 (nRF52840) and on an ESP32 board.
+4. Existing readers keep working untouched (USB NMEA, Nordic UART NMEA, LNS).
+
+Non-goals for version 1: maps on the device, turn-by-turn voice, LoRa mesh sharing, editing
+waypoints on the device (only "mark here" is planned), XML parsing on the device.
+
+## 2. Study: what exists, what is missing
+
+| Candidate | Direction | Verdict |
+|---|---|---|
+| **LNS Navigation** characteristic 0x2A68 | device to host | Standard way to say "bearing / distance / ETA to the next waypoint". Any LNS client gets it. Use it as an *output*. |
+| **LNS LN Control Point** 0x2A6B | host to device | Defines Navigation Control (start, stop, pause, continue, skip waypoint, nearest waypoint), Request Number of Routes, Request Name of Route, Select Route. It can *select* a route that already lives on the device but has **no way to upload** points or waypoints. Useful as a thin standard control surface, not enough alone. |
+| **NMEA 0183 WPL / RTE** (host to device), **RMB / XTE / BWC** (device to host) | both | Waypoint and route exchange as plain sentences (what OpenCPN-class software speaks). Names are short, sentences are limited to 82 characters, no acknowledgements, no storage management. Worth a compatibility layer later, wrong as the main protocol. |
+| **GPX** | file | Right format for the user, wrong for a microcontroller (XML, hundreds of KB). The **host converts GPX to compact records**; the device never sees XML. |
+| Custom GATT service + binary protocol | both | Needed for upload, list, delete, sync, and rich state. Chosen as the backbone ("NavLink"), with LNS Navigation as a compatible output on the side. |
+
+Verify before implementing the LNS part: the exact flag bits of 0x2A68 and the opcode values of the LN Control
+Point. They are written below from the Bluetooth LNS 1.0.1 specification as remembered; a search only
+confirmed that Request Number of Routes is 0x04, Select Route 0x06 and Response Code 0x20 (Nordic SDK
+names). NavLink itself does not depend on them.
+
+Hardware facts that shape the design (measured on this project's firmware):
+
+- T114 internal filesystem: **28 KB** (7 blocks of 4 KB at 0xED000), shared with settings and the
+  Bluetooth bond keys. Realistic free space for route data: **8 to 12 KB**. About 590 KB of application flash is
+  unused, so a larger private store is possible (section 6.3).
+- RAM: 248 KB total, 17 KB used. The active route lives in RAM.
+- BLE link as negotiated by Windows today: ATT MTU 247, data length 251, 2M PHY. A 5 KB route uploads in about a second.
+
+## 3. Architecture
+
+```
+  GPX file / map app                         T114 or ESP32
+  +---------------------+                +-----------------------------+
+  | Deck Atlas / phone  |   NavLink      |  protocol layer (portable)  |
+  |  GPX -> records     | <------------> |  store: waypoints, routes   |
+  |  simplify, name     |  BLE or USB    |  nav engine (portable)      |
+  +---------------------+                |  UI page + alerts           |
+        ^   ^                            +-----------------------------+
+        |   | NMEA text, LNS (read only, unchanged)
+        +---+----------------------------------- GNSS, 1 Hz or more
+```
+
+Layers, bottom up:
+
+1. **Transport** (platform code): BLE GATT custom service, USB CDC serial, optionally Classic SPP on a
+   classic ESP32. All three carry the same byte stream.
+2. **Framing and protocol** (portable): frames with CRC, request / response, chunked uploads.
+3. **Store** (portable logic, platform file API): waypoints and routes, atomic commits.
+4. **Navigation engine** (portable, pure functions plus a small state machine): given a fix and a target
+   or route it produces bearing, distance, cross-track, leg progress, ETA, events.
+5. **UI and outputs** (platform): NAV page, banners, LED; LNS Navigation notifications; optional NMEA
+   RMB / XTE.
+
+Layers 2 to 4 are plain C++ with no Arduino dependency, tested on the PC like `geo.cpp` already is.
+
+## 4. Transports
+
+### 4.1 BLE service
+
+One extra 128-bit service next to Nordic UART (NMEA) and LNS, advertised with them.
+
+| Item | UUID | Properties |
+|---|---|---|
+| NavLink service | `62d85b40-fb67-4348-9685-fee25e6a0001` | |
+| RX (host to device) | `62d85b40-fb67-4348-9685-fee25e6a0002` | write, write without response |
+| TX (device to host) | `62d85b40-fb67-4348-9685-fee25e6a0003` | notify |
+
+A frame may be longer than one write or one notification (MTU 23 gives 20 bytes). The receiver treats
+both characteristics as a **byte stream**, so fragmentation is invisible. Clients should request the
+largest MTU their stack allows; the device never requests anything.
+
+**Security.** NavLink changes what the device shows and guides to, so it is *not* protected by the
+application level gate used for NMEA and LNS. The three attributes (and the TX CCCD) require an
+**encrypted, authenticated (passkey) link**, enforced by the BLE stack. A client that has not paired
+cannot read, write or subscribe. Consequence: with the "BLE PIN" setting off, NavLink is only reachable
+over USB. A custom service allows this; the library's stock UART service does not.
+
+One client at a time on BLE (as today). A host that wants to share the board between programs should own
+the connection and re-export it (section 8.3).
+
+### 4.2 USB serial (CDC)
+
+USB keeps streaming NMEA exactly as today. NavLink frames travel on the same port:
+
+- The device **never interleaves** NMEA lines and frames byte-wise: each is written whole.
+- A NMEA line starts with `$` (0x24) and ends with `\n`. A frame starts with `0xC0` and ends with `0x00`.
+  The first byte tells which one follows (a frame body is COBS encoded, so it can contain `$` and `\n`
+  bytes, which is why a frame has its own start byte).
+- Device output of frames starts after the first valid frame **received**, and stops after 30 s without one.
+  A plain NMEA reader (gpsd, a terminal) never sees binary data. Hosts send a `PING` every 10 s.
+- Physical access is trusted: no pairing on USB.
+
+`StreamParser` in the reference codec implements this and is tested against byte-by-byte delivery,
+corrupted frames, runaway frames and 20 KB of random noise.
+
+### 4.3 Classic SPP (ESP32 only)
+
+The original ESP32 can expose the same stream as a Bluetooth Classic serial port (RFCOMM), which some
+Linux and Android tools handle more easily than GATT. Not available on the nRF52840, ESP32-S3 or
+ESP32-C3. Optional; the BLE service is the common denominator.
+
+## 5. Wire protocol
+
+All integers are little endian. Strings are a `u8` length followed by UTF-8 bytes (no terminator).
+Coordinates are `int32` in degrees x 10^7, the unit of the BLE Location and Speed characteristic.
+Altitude `int16` metres, `-32768` = unknown.
+
+### 5.1 Frame
+
+```
+0xC0 | COBS( type:u8  seq:u8  payload...  crc16:u16 ) | 0x00
+```
+
+- COBS (consistent overhead byte stuffing) removes every `0x00` from the body, so `0x00` is an
+  unambiguous end marker and a receiver can resynchronise after any corruption.
+- CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF, no reflection, no final xor; check value of
+  `123456789` is `0x29B1`) over `type`, `seq` and `payload`, stored low byte first.
+- A frame with a bad CRC, bad COBS or too long is dropped silently (the sender retries on timeout).
+- Max decoded body (type to CRC): negotiated in HELLO (`max_frame`, 240 on the T114: with the COBS byte and the
+  start and end bytes that is 243, one MTU-247 notification of 244 bytes).
+
+### 5.2 Requests, responses, events
+
+- The host sends a request with a type from the table and a sequence number it chooses.
+- The device answers with type `request | 0x80`, the same `seq`, and a payload that **starts with a
+  status byte**, followed by a body when the status is 0.
+- The device sends unsolicited frames (`NAV_STATE` 0x40, `EVENT` 0x41) with its own running `seq`.
+- Timeout for a response: 2 s, then retry the same request. Requests are written to be **idempotent**
+  (a repeated `WP_PUT` stores the same record, a repeated `RT_POINTS` chunk is acknowledged again).
+- One request in flight at a time (simple, enough: section 2).
+
+| Status | Name | Meaning |
+|---|---|---|
+| 0 | OK | |
+| 1 | UNKNOWN_TYPE | type not supported (check HELLO features) |
+| 2 | MALFORMED | length or field out of range |
+| 3 | BAD_PARAM | value invalid (latitude outside +-90, empty name...) |
+| 4 | NOT_FOUND | id unknown |
+| 5 | EXISTS | not used by version 1 (puts overwrite) |
+| 6 | FULL | storage or count limit reached |
+| 7 | BUSY | an upload from another connection is in progress |
+| 8 | NOT_PERMITTED | link not authenticated |
+| 9 | BAD_STATE | for example `RT_POINTS` without `RT_BEGIN` |
+| 10 | CRC_MISMATCH | route data CRC-32 does not match |
+| 11 | INTERNAL | storage error |
+
+### 5.3 Message types
+
+| Type | Name | Request payload | Response body (after status) |
+|---|---|---|---|
+| 0x01 | HELLO | `ver:u8, client:str` | `ver:u8, max_frame:u16, features:u32, max_wp:u16, max_rt:u16, max_pts:u16, wp_count:u16, rt_count:u16, store_rev:u32, free_bytes:u32, device_id:u8[8], model:str, fw:str` |
+| 0x02 | PING | any bytes | the same bytes |
+| 0x03 | STREAM_SET | `mask:u8` | (none) |
+| 0x10 | WP_PUT | `count:u8, waypoint[count]` | `stored:u8` |
+| 0x11 | WP_DEL | `mode:u8, count:u8, id:u32[count]` (mode 0 listed, 1 all) | `deleted:u16` |
+| 0x12 | WP_LIST | `start:u16, max:u8` | `total:u16, count:u8, waypoint[count]` |
+| 0x20 | RT_BEGIN | `id:u32, flags:u8, corridor:u16, npoints:u16, length_m:u32, name:str` | (none) |
+| 0x21 | RT_POINTS | `start:u16, count:u8, point[count]` | `next_expected:u16` |
+| 0x22 | RT_END | `crc32:u32` | `length_m:u32, store_rev:u32` |
+| 0x23 | RT_ABORT | (none) | (none) |
+| 0x24 | RT_DEL | `mode:u8, count:u8, id:u32[count]` | `deleted:u16` |
+| 0x25 | RT_LIST | `start:u16, max:u8` | `total:u16, count:u8, entry[count]` |
+| 0x26 | RT_GET | `id:u32, start:u16, max:u8` | `npoints:u16, start:u16, count:u8, point[count]` |
+| 0x30 | NAV_GOTO | `0, id:u32` stored waypoint, or `1, lat:i32, lon:i32, name:str` temporary | (none) |
+| 0x31 | NAV_ROUTE | `id:u32, reverse:u8, start_mode:u8, start_index:u16` | `leg:u16` |
+| 0x32 | NAV_CTRL | `op:u8` (0 stop, 1 pause, 2 resume, 3 next, 4 previous, 5 restart) | (none) |
+| 0x33 | NAV_STATE_GET | (none) | nav state record |
+| 0x40 | NAV_STATE | device to host, nav state record | |
+| 0x41 | EVENT | device to host, `code:u8, leg:u16, value:i32, name:str` | |
+| 0x50 | CFG_SET | `count:u8, (key:u16, value:i32)[count]` | (none) |
+| 0x51 | CFG_GET | `count:u8, key:u16[count]` (0 = all) | `count:u8, (key:u16, value:i32)[count]` |
+
+Rules: HELLO is the first request; the response tells the host what is supported. A device ignores
+trailing bytes it does not know (so later versions can append fields) and answers `UNKNOWN_TYPE` for
+types it does not implement. `ver` is the major version: change it only for incompatible changes.
+
+`features` bits: 0 waypoints, 1 routes, 2 navigation, 3 events, 4 track log (reserved), 5 compass
+present, 6 config, 7 LNS Navigation output.
+
+`STREAM_SET` mask: bit 0 `NAV_STATE` at 1 Hz while navigating, bit 1 events, bit 2 `NAV_STATE` also
+while idle (heartbeat). Everything is off after a connection starts, so an idle client costs no airtime.
+
+### 5.4 Records
+
+**waypoint** (19 bytes plus the name text, at most 43):
+
+| Field | Type | Note |
+|---|---|---|
+| id | u32 | chosen by the host; bit 31 set = created on the device ("mark here") |
+| lat, lon | i32, i32 | degrees x 1e7 |
+| alt | i16 | metres, -32768 unknown |
+| radius | u16 | arrival radius in metres, 0 = device default |
+| symbol | u8 | 0 generic; the rest is a host / UI convention |
+| flags | u8 | bit 0 hidden (kept, not listed on the device) |
+| name | str | at most 24 bytes UTF-8, control characters are rejected |
+
+**route point** (10 bytes plus the label text, at most 22):
+
+| Field | Type | Note |
+|---|---|---|
+| lat, lon | i32, i32 | |
+| flags | u8 | bit 0 announce: raise an event when this point is reached, bit 1 must reach: do not skip by abeam |
+| label | str | at most 12 bytes ("Turn left"), may be empty |
+
+**route header** (in `RT_BEGIN`, `RT_LIST`): `id:u32, flags:u8` (bit 0 loop), `corridor:u16` (metres, 0 = device
+default), `npoints:u16`, `length_m:u32` (0 from the host = the device computes it), name `str` at most 24 bytes.
+`RT_LIST` entries are exactly: `id:u32, flags:u8, corridor:u16, npoints:u16, length_m:u32, name:str`.
+
+**nav state record** (40 bytes, used by `NAV_STATE` and `NAV_STATE_GET`):
+
+| Offset | Field | Type | Unit / note |
+|---|---|---|---|
+| 0 | flags | u8 | bit 0 active, 1 paused, 2 GPS fix ok, 3 arrived (destination reached), 4 off route |
+| 1 | mode | u8 | 0 none, 1 goto, 2 route |
+| 2 | route_id | u32 | 0 when not a route |
+| 6 | leg | u16 | index of the target point (0 based) |
+| 8 | legs | u16 | number of route points, 1 for goto |
+| 10 | target_lat, target_lon | i32, i32 | degrees x 1e7 |
+| 18 | bearing | u16 | degrees x 100, true north, from the current position to the target |
+| 20 | heading | u16 | degrees x 100, `0xFFFF` unknown |
+| 22 | distance | u32 | decimetres to the target |
+| 26 | xte | i32 | cross-track error in centimetres, positive = right of the leg line, 0 for goto |
+| 30 | remaining | u32 | metres to the end of the route (goto: = distance) |
+| 34 | eta | u32 | seconds to the end, `0xFFFFFFFF` unknown |
+| 38 | speed | u16 | smoothed ground speed, cm/s |
+
+**event codes:** 1 waypoint reached, 2 route complete, 3 off route (`value` = xte in cm), 4 back on
+route, 5 distance alert (`value` = threshold in metres), 6 navigation started, 7 navigation stopped,
+8 GPS lost, 9 GPS recovered, 10 store changed (`value` = new `store_rev`; the host refreshes its lists).
+`leg` is the point concerned, `name` the target name (may be empty).
+
+**config keys** (all `i32`): 1 default arrival radius m (25), 2 default corridor width m (50), 3 alert
+distance 1 m (500), 4 alert distance 2 m (100), 5 alert distance 3 m (0 = off), 6 auto advance to the next
+leg (1), 7 minimum speed for a valid heading in 0.1 km/h (30).
+
+### 5.5 Route upload (the one multi-step transfer)
+
+```
+host                                    device
+ RT_BEGIN id,name,npoints  ---------->  checks limits, opens a staging file
+                           <---------   status OK
+ RT_POINTS 0, n0 points    ---------->  appends, expects index n0 next
+                           <---------   OK, next_expected = n0
+ RT_POINTS n0, n1 points   ---------->
+                           <---------   OK, next_expected = n0+n1
+ ...
+ RT_END crc32              ---------->  all points received? CRC-32 matches?
+                           <---------   OK, length_m, store_rev   (committed atomically)
+```
+
+- Nothing is visible until `RT_END` succeeds; the staging file replaces any route with the same id by
+  rename, so a lost link never leaves a half route. A new `RT_BEGIN`, `RT_ABORT` or a disconnect discards it.
+- `RT_POINTS` must start at `next_expected`. A chunk the device already holds is acknowledged without
+  change (a lost response is simply retried); a chunk starting beyond `next_expected` is `BAD_STATE` and the
+  response still carries `next_expected`, so the host resumes from there.
+- CRC-32 is zlib's, over the concatenated point records of all chunks in order.
+- With MTU 247 a chunk holds about 20 points. 500 points are 25 requests, about one second.
+
+### 5.6 Examples (produced by the reference codec)
+
+HELLO from a client named `deckatlas`, seq 1 (body before COBS: `01 01 | 01 09 'deckatlas' | crc`):
+
+```
+c0 10 01 01 01 09 64 65 63 6b 61 74 6c 61 73 5f 66 00
+```
+
+`WP_PUT` of one waypoint (id 7, 48.8584 N 2.2945 E, 35 m, radius 30 m, "Tour Eiffel"), seq 2. The 30 byte
+record decodes as `07 00 00 00 | 40 33 1f 1d | e8 1c 5e 01 | 23 00 | 1e 00 | 00 | 00 | 0b "Tour Eiffel"`
+(id, lat 488584000, lon 22945000, alt 35, radius 30, symbol 0, flags 0, name):
+
+```
+c0 05 10 02 01 07 01 01 0a 40 33 1f 1d e8 1c 5e 01 23 02 1e 01 01 0f 0b 54 6f 75 72 20 45 69 66 66 65 6c 24 0d 00
+```
+
+`NAV_GOTO` waypoint 7, seq 3:
+
+```
+c0 03 30 03 02 07 01 01 03 8e 37 00
+```
+
+Route "Paris walk" (id 0x1234, 3 points, 6100 m), seq 4, 5, 6:
+
+```
+RT_BEGIN   c0 05 20 04 34 12 01 01 01 01 02 03 03 d4 17 01 0e 0a 50 61 72 69 73 20 77 61 6c 6b ec cd 00
+RT_POINTS  c0 03 21 05 01 0a 03 40 33 1f 1d e8 1c 5e 01 0f 05 53 74 61 72 74 30 89 1f 1d 80 b0 64 01 10 06
+           4c 6f 75 76 72 65 50 60 1e 1d f8 90 66 01 0e 0a 4e 6f 74 72 65 2d 44 61 6d 65 6b 95 00
+RT_END     c0 09 22 06 ae ed c8 63 a9 14 00
+```
+
+(`RT_POINTS` is one frame; it is wrapped here for reading.) Then `NAV_ROUTE` id 0x1234, forward, start at the
+nearest leg, seq 7:
+
+```
+c0 05 31 07 34 12 01 01 02 01 01 03 55 bb 00
+```
+
+## 6. Device side
+
+### 6.1 Navigation engine
+
+Inputs: fix (lat, lon, speed, course, HDOP, time), target or route, config. All formulas on a spherical
+earth (R = 6 371 008.8 m); the error against the ellipsoid is below 0.5 %, irrelevant for walking, riding
+and driving. Legs longer than 200 km are rejected at upload.
+
+- **Bearing and distance** to the target: initial great circle bearing, haversine distance.
+- **Cross-track and along-track** on the leg A to B for position P: `xt = asin(sin(d_AP/R) * sin(b_AP - b_AB)) * R`,
+  `at = acos(cos(d_AP/R) / cos(xt/R)) * R`, signed by whether P is before A. Sign convention: xte positive when
+  P is right of the line A to B.
+- **Heading:** course over ground while speed is at least `min heading speed` (default 3 km/h, same as the
+  LNS rule), else the last valid heading marked stale after 10 s. The T114 has no compass, so standing still gives
+  a bearing but no arrow direction. A board with a magnetometer sets feature bit 5 and reports compass heading.
+- **Arrival:** the effective radius is `max(point radius or default, 5 m x HDOP)`. Reached when the distance is
+  below it for 2 consecutive fixes.
+- **Advance to the next leg** when either the target is reached, or the position is **abeam** (along-track
+  at least the leg length) while the cross-track error is within the corridor, unless the point has the *must reach* flag.
+  Debounced over 2 fixes. This keeps a route moving when the point is cut inside the radius' blind spot.
+- **Start:** `start_mode` 0 first leg, 2 explicit leg, 1 nearest leg: the leg with the smallest
+  `|xte|` whose along-track lies inside the leg; if none, the leg of the nearest point.
+- **Reverse:** the same route walked backwards (the point order is read from the end). Loop routes wrap around.
+- **Off route:** `|xte|` above the corridor for 5 s raises event 3 once and sets the flag; it clears and raises
+  event 4 when `|xte|` falls below 80 % of the corridor for 5 s.
+- **Distance alerts:** each configured threshold fires once per approach to a point (event 5) and re-arms when the
+  distance exceeds 125 % of it again.
+- **ETA:** remaining route length divided by the ground speed averaged over 30 s (exponential); unknown below 0.5 m/s.
+- **GPS lost** (no fix for 10 s): navigation holds its state, shows the last known figures greyed, events 8 and 9.
+- **Persistence:** target, route, leg, direction and pause are saved when they change. After a reboot navigation
+  restores **paused**; one press (or `NAV_CTRL resume`) continues.
+
+### 6.2 UI
+
+- A **NAV** page joins the carousel right after Position. No target: "no target, send one from the app". With a target:
+  an arrow rotated by `bearing - heading` (outline only and a north-up bearing figure when the heading is stale), distance in
+  large digits (m below 1 km, then km), ETA, next point name and `leg 3/9`, and for routes a cross-track bar
+  (line offset left / right with the figure).
+- Hold on the NAV page opens a small carousel in the style of the settings: skip point, previous point, pause or resume,
+  reverse, stop. Short = next entry, hold = do it.
+- Alerts reuse the existing banner and wake logic (as the pairing prompt does): "REACHED name" (green), "OFF ROUTE 85 m left"
+  (red, flashing), "name in 100 m". The screen wakes on events; the green LED blinks fast for 3 s on arrival. No sound
+  hardware on the T114: the host can beep or speak on `EVENT`.
+- Settings additions: arrival radius, corridor width, alert distances (list of presets), auto advance.
+- Position page long hold (planned): "mark waypoint here", id with bit 31 set, event 10 tells the host.
+
+### 6.3 Storage
+
+Records are tiny (a waypoint 19 to 43 bytes, a route point 10 to 22). What differs is the store:
+
+| Store | T114 version 1 | T114 later (private region) | ESP32 |
+|---|---|---|---|
+| Medium | LittleFS shared with settings and bonds, 28 KB | second LittleFS on a reserved flash region | LittleFS partition, 1 MB or more |
+| Layout | one packed file `/nav` rewritten atomically (temp file and rename) | one file per route | one file per route |
+| Waypoints | 32 | 512 | 1000 |
+| Routes | 4 | 32 | 50 |
+| Points per route | 300, 600 in total | 2000 | 5000 |
+
+The T114 numbers are conservative estimates from 8 to 12 KB of free space and must be measured on the device
+before they are put in the HELLO response. The device advertises the real limits in HELLO (`max_wp`, `max_rt`,
+`max_pts`, `free_bytes`) and the host adapts: it must simplify a track to fit.
+
+The private region on the T114: shrink the application region in the linker script (`FLASH` ends at
+0xED000 today, firmware uses about 0x5A000), reserve for example 0xA0000 to 0xE8000, and create a second
+`Adafruit_LittleFS` with a block device on top of the core's SoftDevice-safe flash routines. The UF2 update
+only rewrites the pages it carries, so the store survives firmware updates, as the Bluetooth bonds do now.
+This is a contained but delicate change and is **not** needed for version 1.
+
+### 6.4 Robustness and limits
+
+- Parsers are bounded: frame length, string lengths, counts and every coordinate are validated before use
+  (latitude +-90, longitude +-180, no NaN-like values, names without control characters).
+- Free-space checks before `RT_BEGIN`; commits are atomic; a power cut leaves the old data.
+- Rate: at most 1 `NAV_STATE` per second; events are queued (16) and dropped oldest first.
+- Nothing from NavLink can change firmware, pairing or settings other than the config keys above.
+
+## 7. Standard outputs while navigating
+
+So that a client that knows nothing about NavLink still sees the guidance.
+
+**LNS Navigation (0x2A68), notify 1 Hz**, added to the LNS service when navigating:
+flags (16 bit): bit 0 remaining distance present, bit 2 ETA present, bits 3 to 4 position status, bit 5 heading source
+(0 movement, 1 compass), bit 6 indicator type (0 to waypoint, 1 to destination), bit 7 waypoint reached, bit 8 destination
+reached; then bearing `u16` (0.01 deg), heading `u16` (0.01 deg), remaining distance `u24` (0.1 m), ETA 7 bytes (UTC date
+time as in Location and Speed). The LN Feature value gains remaining distance (bit 7) and ETA (bit 9).
+
+**LN Control Point (0x2A6B)**, a small subset: Navigation Control (start, stop, pause, continue, skip waypoint, nearest waypoint),
+Request Number of Routes, Request Name of Route, Select Route, with Response Code replies; other opcodes answer "not
+supported". It requires the same authenticated link as NavLink (it changes state).
+
+**NMEA text (USB, Nordic UART):** while navigating the device also emits `RMB` (cross-track, steer direction, destination,
+range, bearing), `XTE`, and `WPL` for the current target, so OpenCPN-class software and gpsd clients show it. A
+later step may also **accept** `WPL` and `RTE` on USB as a compatibility input.
+
+## 8. Host side
+
+### 8.1 GPX to NavLink
+
+| GPX | Becomes | Rules |
+|---|---|---|
+| `wpt` | waypoint | name cut to 24 bytes on a character boundary, `ele` to alt, `sym` mapped to a symbol or 0 |
+| `rte` / `rtept` | route | `rtept` name to the point label (12 bytes); consecutive duplicate points removed |
+| `trk` / `trkseg` / `trkpt` | route | joined, then **simplified** (Ramer-Douglas-Peucker, default 10 m) and, if still above the device limit, with a larger tolerance until it fits; the first and last point are always kept |
+| time, extensions, links | ignored | |
+
+Ids must be stable so a re-upload replaces instead of duplicating: `id = crc32("gpx:" + file_name + ":" + kind + ":" + index) & 0x7FFFFFFF`
+(bit 31 stays free for device-created waypoints). The host reads HELLO first and refuses an upload that cannot fit
+(and says so) instead of discovering it half way.
+
+### 8.2 Reference client
+
+`tools/navlink/navlink.py` has the framing, the stream parser and the request builders. Next to it (version 0.4 work):
+a command line tool on top of `bleak` and `pyserial`:
+
+```
+navlink.py scan | state | goto 48.8584 2.2945 "Tour Eiffel" | put-gpx walk.gpx | nav 0x1234 --nearest | stop | ls
+```
+
+with BLE and USB as interchangeable transports, and a simulator that speaks the device side for host tests.
+
+### 8.3 Deck Atlas and phones
+
+- **Deck (Linux, BlueZ).** Pairing needs a BlueZ agent that can take a passkey (`bluetoothctl` with `agent KeyboardOnly`;
+  in the launcher a small `org.bluez.Agent1` implementation with an on-screen keypad, since the cyberdeck has a keyboard). After
+  pairing, the bond is reused. Because only one BLE client can connect, a small daemon on the deck should **own** the connection
+  and re-export it locally: a gpsd-compatible NMEA source for map software, plus a local socket with the NavLink API for Deck Atlas
+  and the launcher. The same daemon can read USB when the board is plugged in.
+- **Android / desktop Chrome.** Web Bluetooth can drive the whole protocol from a static web page (GPX in, upload, state view),
+  the cheapest "mobile app". iOS Safari has no Web Bluetooth (Bluefy and similar browsers do); a native app via Core Bluetooth
+  handles pairing prompts by itself. A Flutter or React Native app can reuse the same codec port.
+- Ports of the codec (JavaScript, Dart, Kotlin) are mechanical: framing is 40 lines, the messages are fixed layouts. The Python test vectors
+  in `tools/test/navlink_test.py` are the conformance suite.
+
+## 9. Tests
+
+1. **Codec conformance:** the vectors in section 5.6, CRC check value, COBS known answers (all in `navlink_test.py`).
+2. **Engine on the PC** (`tools/test`): synthetic tracks walked along a route with GPS noise: leg advance, cutting corners, U-turns,
+   off-route and recovery, loop and reverse, start at the nearest leg, polar and antimeridian routes; bearing, distance and cross-track
+   against an independent geodesic implementation, as the UTM and sun code are checked today.
+3. **Protocol fuzzing:** random frames and valid frames with flipped bytes against the real parser (host build): no crash, no state
+   change on a bad frame, bounded memory.
+4. **Store:** power-cut simulation at every write of an upload and a commit: after each, the old data or the complete new data.
+5. **End to end:** simulator speaking the device side, then the real board over USB and BLE with the reference tool; MTU 23
+   forced to prove fragmentation.
+
+## 10. Roadmap
+
+| Version | Content |
+|---|---|
+| 0.4 | Split portable code into `lib/` (geo, nav, protocol), NavLink service on BLE and USB, waypoints, go to, NAV page, events, reference CLI with GPX import |
+| 0.5 | Routes (upload, list, follow), cross-track, off-route and distance alerts, persistence, Deck Atlas integration |
+| 0.6 | LNS Navigation and Control Point, NMEA RMB / XTE / WPL out, WPL / RTE in |
+| 0.7 | "Mark here", track log in flash and export as GPX, optional private flash store on the T114 |
+| 1.0 | ESP32 port on the same protocol and engine (see `docs/ESP32-PORT.md`) |
+
+## 11. Decisions to confirm
+
+1. NavLink as a custom service with passkey-protected attributes (section 4.1), accepting that with BLE PIN off it is USB only.
+2. Binary frames with COBS and CRC, not proprietary NMEA sentences (the NMEA compatibility layer comes later, section 7).
+3. GPX handled entirely on the host; the device only has compact records and conservative limits it reports itself.
+4. One request in flight, one BLE client; the deck runs a small daemon that owns the connection.
+5. Which ESP32 board to target first (affects the display, GNSS chip and power code, not the protocol): see `docs/ESP32-PORT.md`.

@@ -119,6 +119,16 @@ Not in LNS: per-satellite data, VDOP, fix mode details. Use the Nordic UART serv
 addresses, one per mode; clients cache the GATT table per address, so a device that was paired or
 cached with an older version simply shows up as a new one.
 
+## Navigation framework (design)
+Sending waypoints and routes to the board, and following them (bearing, distance, cross-track, alerts), is
+designed but not implemented yet:
+
+- [`docs/NAVLINK.md`](docs/NAVLINK.md): study of the options (LNS Navigation, NMEA WPL/RTE, GPX), the NavLink
+  protocol (BLE service and USB, frames, records, route upload), the navigation engine, storage limits, GPX
+  handling on the host, Deck Atlas and phone notes, tests and roadmap.
+- [`docs/ESP32-PORT.md`](docs/ESP32-PORT.md): plan for an ESP32 version from the same source tree.
+- `tools/navlink/navlink.py`: reference host codec; `python tools/test/navlink_test.py` checks it.
+
 ## License
 MIT, see `LICENSE`. Exception: `boards/heltec_t114.json` is adapted from the Meshtastic firmware
 repository (GPL-3.0) and `variants/heltec_t114/` follows its T114 pin map (the file headers keep the
