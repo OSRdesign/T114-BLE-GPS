@@ -1,5 +1,6 @@
 #include "navapp.h"
 #include "config.h"
+#include "flashstore.h"
 #include <Adafruit_LittleFS.h>
 #include <InternalFileSystem.h>
 
@@ -7,7 +8,8 @@ using namespace Adafruit_LittleFS_Namespace;
 
 NavApp g_nav;
 
-static const char *NAV_FILE = "/nav";
+static FlashStore g_flash;
+static const char *NAV_FILE = "/nav"; // v0.4 location, read once to migrate
 static const char *NAV_TMP = "/nav.tmp";
 static const uint32_t USB_IDLE_MS = 30000; // frames go to USB only while the host keeps talking
 
@@ -20,7 +22,9 @@ static uint32_t freeBytesThunk() { return g_nav.freeBytes(); }
 
 uint32_t NavApp::freeBytes() const
 {
-    return (NAVLINK_MAX_WP - _store.count()) * 43u;
+    size_t used = 0;
+    g_flash.data(used);
+    return FlashStore::capacity() - (uint32_t)used;
 }
 
 void NavApp::emit(uint8_t channel, const uint8_t *frame, size_t len)
@@ -43,11 +47,16 @@ void NavApp::begin(Links &links)
         caps.deviceId[4 + i] = (id1 >> (8 * i)) & 0xFF;
     }
     _server = new navlink::Server(_store, _engine, caps, emitThunk, this);
+    g_flash.begin();
     load();
 }
 
 void NavApp::load()
 {
+    size_t len = 0;
+    const uint8_t *p = g_flash.data(len);
+    if (p && navlink::loadState(_store, _engine, p, len)) return;
+    // nothing in the dedicated store yet: take over what v0.4 kept in the LittleFS, and move it
     File f(InternalFS);
     bool ok = f.open(NAV_FILE, FILE_O_READ);
     if (!ok) ok = f.open(NAV_TMP, FILE_O_READ); // a power cut between writing and renaming leaves the temp file
@@ -55,21 +64,19 @@ void NavApp::load()
     static uint8_t buf[2048];
     size_t n = f.read(buf, sizeof buf);
     f.close();
-    navlink::loadState(_store, _engine, buf, n);
+    if (navlink::loadState(_store, _engine, buf, n)) {
+        save();
+        InternalFS.remove(NAV_FILE);
+        InternalFS.remove(NAV_TMP);
+    }
 }
 
 void NavApp::save()
 {
-    static uint8_t buf[2048];
+    static uint8_t buf[12288];
     size_t n = navlink::saveState(_store, _engine, buf, sizeof buf);
     if (!n) return;
-    InternalFS.remove(NAV_TMP);
-    File f(InternalFS);
-    if (!f.open(NAV_TMP, FILE_O_WRITE)) return;
-    size_t w = f.write(buf, n);
-    f.close();
-    if (w != n) return;
-    InternalFS.rename(NAV_TMP, NAV_FILE); // replaces the old file in one step
+    g_flash.commit(buf, n);
 }
 
 bool NavApp::recentEvent(nav::Event &e, uint32_t maxAgeMs) const
