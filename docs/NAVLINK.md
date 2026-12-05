@@ -183,12 +183,16 @@ Altitude `int16` metres, `-32768` = unknown.
 | 0x41 | EVENT | device to host, `code:u8, leg:u16, value:i32, name:str` | |
 | 0x50 | CFG_SET | `count:u8, (key:u16, value:i32)[count]` | (none) |
 | 0x51 | CFG_GET | `count:u8, key:u16[count]` (0 = all) | `count:u8, (key:u16, value:i32)[count]` |
+| 0x60 | TRK_INFO | (none) | `count:u32, capacity:u32, flags:u8 (bit 0 logging on), first_time:u32, last_time:u32` (times are UTC seconds since 1970, 0 = unknown) |
+| 0x61 | TRK_READ | `start:u32, max:u8` (0 = as many as fit) | `start:u32, n:u8, point[n]`: up to 15 points of `lat:i32, lon:i32 (1e-7 deg), time:u32, alt:i16 (-32768 unknown), flags:u8` (bit 0 starts a new segment, bit 7 damaged record); 0 points past the end |
+| 0x62 | TRK_CLEAR | (none) | (none) |
+| 0x63 | TRK_SET | `on:u8` | (none) |
 
 Rules: HELLO is the first request; the response tells the host what is supported. A device ignores
 trailing bytes it does not know (so later versions can append fields) and answers `UNKNOWN_TYPE` for
 types it does not implement. `ver` is the major version: change it only for incompatible changes.
 
-`features` bits: 0 waypoints, 1 routes, 2 navigation, 3 events, 4 track log (reserved), 5 compass
+`features` bits: 0 waypoints, 1 routes, 2 navigation, 3 events, 4 track log, 5 compass
 present, 6 config, 7 LNS Navigation output.
 
 `STREAM_SET` mask: bit 0 `NAV_STATE` at 1 Hz while navigating, bit 1 events, bit 2 `NAV_STATE` also
@@ -355,7 +359,11 @@ and driving. Legs longer than 200 km are rejected at upload.
   (red, flashing), "name in 100 m". The screen wakes on events; the green LED blinks fast for 3 s on arrival. No sound
   hardware on the T114: the host can beep or speak on `EVENT`.
 - Settings additions: arrival radius, corridor width, alert distances (list of presets), auto advance.
-- Position page long hold (planned): "mark waypoint here", id with bit 31 set, event 10 tells the host.
+- Position page, hold: a small menu (mark here, track log switch, screen off, back). **Mark here** stores a waypoint named
+  `Mark n` at the last fix (at most 3 s old, otherwise "NO FIX"), id with bit 31 set (`0x80000000 | n`, numbers are not reused
+  while a later one exists), altitude from the GPS. Event 10 (store changed) tells the host; the waypoint is saved with the
+  other state after 2 s like every change. "WAYPOINTS FULL" when the store has no room.
+- Settings: **Track log** (on / off) and **Clear track**. The trip page shows the number of logged points.
 
 ### 6.3 Storage
 
@@ -373,6 +381,28 @@ Records are tiny (a waypoint 19 to 43 bytes, a route point 10 to 22), so the lim
 The application region ends at `0x9D000` (`ld/t114_app.ld`); a firmware update (UF2) only rewrites the pages it carries, so waypoints and routes survive it, as do the Bluetooth bonds. The state is one image (`N L` version 2: revision, waypoints, config, target, routes); routes are fixed 21 byte point records read **in place from flash**, and a save streams waypoints from RAM and routes straight from the old slot into the new one, so no large RAM buffer is needed. Version 1 images (firmware 0.4) still load.
 
 The device advertises the real limits in HELLO (`max_wp`, `max_rt`, `max_pts`, `free_bytes`) and the host adapts: it simplifies a track (Ramer-Douglas-Peucker, tolerance growing from 10 m) to fit.
+
+### 6.3.1 Track log (0.7)
+
+A second flash region, `0x7D000..0x9D000` (128 KB, 32 pages), directly below the NavLink store; the application ends at `0x7D000`
+(the firmware is about 270 KB of the 356 KB left for it). It is a **ring of pages**: each page has a 16 byte header (magic, sequence)
+and 255 records of 16 bytes (`lat, lon, time, alt, flags, check byte`). A record is written once into erased flash, so a power cut
+leaves an empty slot, a whole record, or a torn one that fails its check (reported with the "damaged" flag and skipped by the
+reference tool). When the newest page is full the oldest is erased and becomes the newest, so the log keeps the **last 8160 points**
+and never stops. The ring is rebuilt from flash at boot; nothing else is stored. A firmware update does not touch it.
+
+Records are written with `sd_flash_write` directly (`src/trackflash.cpp`), not through the Adafruit flash cache, which would
+erase and rewrite the whole 4 KB page for every 16 byte record; the completion event is taken from the core with the linker
+option `-Wl,--wrap=flash_nrf5x_event_cb`. Page erases use the core's own function (about 85 ms each, once per 255 points).
+Clearing erases only the pages in use, up to about 3 s for a full log.
+
+What is recorded (`lib/navlink/tracklog.*`, `TrackRecorder`): a valid fix with HDOP at most 5, the first one of a segment, then a
+point every 10 m, or after 3 m when the direction changed by 25 degrees or more at over 1 m/s. Standing still logs nothing. After 60 s
+without a usable fix, or after switching the log off and on, the next point starts a new segment (a `<trkseg>` in the GPX).
+Capacity at one point per 10 m is about 80 km. Logging can be switched off (setting, position menu, `TRK_SET`).
+
+Export: `navlink_cli.py trk-get walk.gpx [--waypoints]` reads every point (15 per request) and writes GPX 1.1 with the time
+and altitude of each point; `--waypoints` adds the device's waypoints, marks included, as `<wpt>`.
 
 ### 6.4 Robustness and limits
 
@@ -466,7 +496,7 @@ with BLE and USB as interchangeable transports, and a simulator that speaks the 
 | 0.4 (implemented: waypoints, go to, NAV page, events, CLI with GPX waypoints; route types answer UNKNOWN_TYPE until 0.5) | Split portable code into `lib/` (geo, nav, protocol), NavLink service on BLE and USB, waypoints, go to, NAV page, events, reference CLI with GPX import |
 | 0.5 (implemented) | Routes (upload, list, read, follow, controls), cross-track, off-route and distance alerts, a dedicated 320 KB flash store, UTF-8 names on screen. Deck Atlas integration is up to the host |
 | 0.6 (implemented, except WPL / RTE in) | LNS Navigation and Control Point, NMEA RMB / XTE / WPL out. WPL / RTE in is still open |
-| 0.7 | "Mark here", track log in flash and export as GPX, optional private flash store on the T114 |
+| 0.7 (implemented) | "Mark here", track log in a 128 KB flash ring and export as GPX. The optional private flash store was dropped: the dedicated store of 0.5 already is that |
 | 1.0 | ESP32 port on the same protocol and engine (see `docs/ESP32-PORT.md`) |
 
 ## 11. Decisions to confirm

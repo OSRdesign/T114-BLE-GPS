@@ -304,6 +304,113 @@ def routes_section(c, t):
     del os.environ["NAVLINK_SIM_CAP"]
 
 
+def walk_north(c, steps, step_m=14.0, lat0=47.0, lon0=3.0, first=0):
+    for i in range(first, first + steps):
+        set_fix(c, lat0 + i * step_m / 111194.9, lon0, speed=1.4, course=0.0)
+        advance(c, 1000)
+
+
+def track_section(c):
+    # ---- mark here ----
+    mark = lambda: c.request(0x7B, b"", check=False)
+    n_wp = n.decode_wp_list(c.request(n.WP_LIST, n.wp_list())[1])[0]
+    c.request(n.WP_DEL, n.wp_del(everything=True))
+    set_fix(c, 47.5, 3.5, valid=False)
+    advance(c, 1000)
+    assert mark()[0] == 1, "no fix: nothing is marked"
+    set_fix(c, 47.123456, 3.654321)
+    advance(c, 1000)
+    assert mark()[0] == 0 and mark()[0] == 0
+    total, lst = n.decode_wp_list(c.request(n.WP_LIST, n.wp_list())[1])
+    assert total == 2 and [w["id"] for w in lst] == [0x80000001, 0x80000002] and [w["name"] for w in lst] == ["Mark 1", "Mark 2"], lst
+    assert abs(lst[0]["lat"] - 47.123456) < 1e-6 and abs(lst[0]["lon"] - 3.654321) < 1e-6 and lst[0]["alt"] == 100
+    c.request(n.WP_DEL, n.wp_del(ids=[0x80000001]))
+    mark()
+    names = [w["name"] for w in n.decode_wp_list(c.request(n.WP_LIST, n.wp_list())[1])[1]]
+    assert names == ["Mark 2", "Mark 3"], names                          # numbers are not reused while a later one exists
+    ev = [e for e in c.events if e["code"] == 10]
+    assert ev, "a mark announces a store change"
+    for i in range(30):                                                  # fill the store: the mark is refused, nothing breaks
+        c.request(n.WP_PUT, n.wp_put([wp(1000 + i)]), check=False)
+    assert mark()[0] == 2, "store full"
+    c.request(n.WP_DEL, n.wp_del(everything=True))
+
+    # ---- track log ----
+    c.request(n.TRK_CLEAR)
+    info = n.decode_trk_info(c.request(n.TRK_INFO)[1])
+    assert info["count"] == 0 and info["capacity"] == 4 * 255 and info["enabled"], info
+    set_fix(c, 47.0, 3.0, valid=False)
+    advance(c, 2000)
+    walk_north(c, 41)
+    info, pts = c.read_track()
+    assert info["count"] == 41 and len(pts) == 41, info
+    assert pts[0]["segment_start"] and not any(p["segment_start"] for p in pts[1:])
+    assert all(pts[i]["lat"] < pts[i + 1]["lat"] for i in range(40)) and abs(pts[0]["lat"] - 47.0) < 1e-6
+    assert pts[0]["time"] and pts[-1]["time"] > pts[0]["time"] and pts[0]["alt"] == 100
+    assert info["first_time"] == pts[0]["time"] and info["last_time"] == pts[-1]["time"]
+    # reading in pieces and past the end
+    st, ch = n.decode_trk_read(c.request(n.TRK_READ, n.trk_read(38, 14))[1])
+    assert st == 38 and len(ch) == 3
+    st, ch = n.decode_trk_read(c.request(n.TRK_READ, n.trk_read(100, 5))[1])
+    assert ch == []
+    st, ch = n.decode_trk_read(c.request(n.TRK_READ, n.trk_read(0, 0))[1])
+    assert len(ch) == 15                                              # the most that fits one frame
+    expect(n.S_MALFORMED, c, n.TRK_READ, b"\x00")
+    expect(n.S_BAD_PARAM, c, n.TRK_SET, b"\x02")
+    # standing still adds nothing
+    for _ in range(20):
+        advance(c, 1000)
+    assert n.decode_trk_info(c.request(n.TRK_INFO)[1])["count"] == 41
+    # off: no new points, and the next point after on starts a new segment
+    c.request(n.TRK_SET, b"\x00")
+    assert not n.decode_trk_info(c.request(n.TRK_INFO)[1])["enabled"]
+    walk_north(c, 5, first=41)
+    assert n.decode_trk_info(c.request(n.TRK_INFO)[1])["count"] == 41
+    c.request(n.TRK_SET, b"\x01")
+    walk_north(c, 3, first=46)
+    info, pts = c.read_track()
+    assert info["count"] == 44 and pts[41]["segment_start"] and not pts[42]["segment_start"], info
+    # the log survives a reboot
+    status, body = c.request(0x7C, b"", check=False)
+    assert status == 0
+    info2, pts2 = c.read_track()
+    assert info2["count"] == 44 and [p["lat"] for p in pts2] == [p["lat"] for p in pts]
+    # the ring: only the newest points are kept, in order
+    c.request(n.TRK_CLEAR)
+    set_fix(c, 47.0, 3.0, valid=False)
+    advance(c, 90000)                                                  # the gap makes the next point a new segment
+    walk_north(c, 1300, step_m=12.0)
+    info, pts = c.read_track()
+    assert 3 * 255 <= info["count"] <= 4 * 255 and len(pts) == info["count"], info
+    lats = [p["lat"] for p in pts]
+    assert all(lats[i] < lats[i + 1] for i in range(len(lats) - 1))
+    last_lat = 47.0 + 1299 * 12.0 / 111194.9
+    assert abs(lats[-1] - last_lat) < 2e-6, (lats[-1], last_lat)
+    # export through the CLI
+    import tempfile
+    lines = []
+    out = lines.append
+    c.request(n.WP_PUT, n.wp_put([wp(7, 47.5, 3.5, "Cabane & <refuge>")]))
+    path = os.path.join(tempfile.mkdtemp(), "walk.gpx")
+    assert cli.run(c, ["trk-get", path, "--waypoints"], out) == 0
+    assert any("written to" in l and "1 waypoint" in l for l in lines), lines
+    g = gpx.parse_gpx(path)
+    assert len(g["tracks"]) == 1 and len(g["tracks"][0]["points"]) == len(pts), len(g["tracks"][0]["points"])
+    assert g["waypoints"][0]["name"] == "Cabane & <refuge>"
+    text = open(path, encoding="utf-8").read()
+    assert "<time>20" in text and text.count("<trkseg>") == 1
+    lines.clear()
+    cli.run(c, ["trk-info"], out)
+    assert lines[0].startswith("track log on: ") and "of 1020 points" in lines[0], lines
+    cli.run(c, ["trk-off"], out)
+    cli.run(c, ["trk-clear"], out)
+    lines.clear()
+    cli.run(c, ["trk-info"], out)
+    assert lines[0].startswith("track log off: 0 of 1020"), lines
+    cli.run(c, ["trk-on"], out)
+    c.request(n.WP_DEL, n.wp_del(everything=True))
+
+
 def main():
     t = Slow(SIM)
     c = n.Client(t)
@@ -312,7 +419,7 @@ def main():
     h = n.decode_hello(c.request(n.HELLO, n.hello("test"))[1])
     assert h["ver"] == 1 and h["max_frame"] == 240 and h["model"] == "sim" and h["fw"] == "test" and h["max_wp"] == 32 and h["free_bytes"] == 12345 and h["max_rt"] == 8 and h["max_pts"] == 1000
     assert h["device_id"] == "a0a1a2a3a4a5a6a7" and h["wp_count"] == 0
-    assert h["features"] & 0b1001111 == 0b1001111                                   # waypoints, routes, nav, events, config
+    assert h["features"] & 0b1011111 == 0b1011111                                   # waypoints, routes, nav, events, track log, config
     assert c.request(n.PING, b"abc")[1] == b"abc"
     assert expect(n.S_BAD_PARAM, c, n.HELLO, bytes([9]) + n.string("x", 24))     # wrong major version: BAD_PARAM
     assert c.request(n.PING, b"")[1] == b""
@@ -475,7 +582,7 @@ def main():
     c.request(n.NAV_CTRL, n.nav_ctrl(n.NAV_STOP))
 
     # ---- device-to-host and unknown types are refused, not ignored ----
-    for tp in (0x40, 0x41, 0x44, 0x60, 0x7D):
+    for tp in (0x40, 0x41, 0x44, 0x64, 0x7D):
         expect(n.S_UNKNOWN_TYPE, c, tp, b"\x00\x00\x00")
 
     routes_section(c, t)
@@ -612,6 +719,8 @@ def main():
     assert lines == ["deleted 1"], lines
     cli.run(c, ["route-rm", "--all"], out)
     cli.run(c, ["rm", "--all"], out)
+
+    track_section(c)
 
     t.close()
     print("navlink end-to-end tests passed (%d fuzz frames)" % (1500 + flipped))

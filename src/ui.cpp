@@ -30,9 +30,11 @@ static void applyPalette(bool night)
 
 // entries of the navigation menu
 enum { NM_PAUSE, NM_NEXT, NM_PREV, NM_REVERSE, NM_STOP, NM_BACK };
+// entries of the position menu (hold on the POSITION page)
+enum { PM_MARK, PM_TRACK, PM_OFF, PM_BACK, PM_ITEMS };
 enum { P_POS, P_NAV, P_SPEED, P_GNSS, P_TIME, P_TRIP, P_LINKS, P_BLE, P_SET, PAGES };
-enum { S_ORIENT, S_BRIGHT, S_NIGHT, S_TIMEOUT, S_LED, S_COORD, S_TZ, S_SPEED, S_RATE, S_GPSRESET, S_LOWBAT, S_BLEPIN, S_FORGET, S_POWER, S_BACK, SET_ITEMS };
-static bool isConfirmItem(uint8_t s) { return s == S_GPSRESET || s == S_FORGET || s == S_POWER; }
+enum { S_ORIENT, S_BRIGHT, S_NIGHT, S_TIMEOUT, S_LED, S_COORD, S_TZ, S_SPEED, S_RATE, S_GPSRESET, S_LOWBAT, S_BLEPIN, S_TRACK, S_TRKCLEAR, S_FORGET, S_POWER, S_BACK, SET_ITEMS };
+static bool isConfirmItem(uint8_t s) { return s == S_GPSRESET || s == S_FORGET || s == S_POWER || s == S_TRKCLEAR; }
 
 static int W() { return cv->width(); }
 static int H() { return cv->height(); }
@@ -235,6 +237,7 @@ void Ui::onShort()
     case MODE_MAIN: _page = (_page + 1) % PAGES; break;
     case MODE_SETTINGS: _sel = (_sel + 1) % SET_ITEMS; break;
     case MODE_NAV: _navSel = (_navSel + 1) % navMenuCount(); break;
+    case MODE_POS: _posSel = (_posSel + 1) % PM_ITEMS; break;
     default: editNext(); break;
     }
 }
@@ -254,6 +257,7 @@ void Ui::editNext()
     case S_RATE: g.rateIdx = (g.rateIdx + 1) % 3; break;
     case S_LOWBAT: g.lowBatOff = !g.lowBatOff; break;
     case S_BLEPIN: g.blePin = !g.blePin; break;
+    case S_TRACK: g.trackLog = !g.trackLog; break;
     default: _confirm = !_confirm; break; // GPS reset, power off: NO / YES
     }
 }
@@ -265,6 +269,9 @@ void Ui::onLong(Gnss &gnss, Battery &bat, Links &links, Trip &trip)
         if (_page == P_SET) {
             _mode = MODE_SETTINGS;
             _sel = 0;
+        } else if (_page == P_POS && _nav) {
+            _mode = MODE_POS;
+            _posSel = 0;
         } else if (_page == P_NAV && _nav && _nav->navState().active) {
             _mode = MODE_NAV;
             _navSel = 0;
@@ -289,6 +296,31 @@ void Ui::onLong(Gnss &gnss, Battery &bat, Links &links, Trip &trip)
         }
         _mode = MODE_MAIN;
         break;
+    case MODE_POS:
+        if (_nav) {
+            switch (_posSel) {
+            case PM_MARK: {
+                char name[28];
+                NavSource::MarkResult r = _nav->markHere(name, sizeof name);
+                if (r == NavSource::MARK_OK) {
+                    char t[28];
+                    snprintf(t, sizeof t, "MARKED %s", name);
+                    showToast(t, C_OK);
+                } else {
+                    showToast(r == NavSource::MARK_NO_FIX ? "NO FIX" : "WAYPOINTS FULL", C_BAD);
+                }
+                break;
+            }
+            case PM_TRACK:
+                _nav->setTrackEnabled(!_nav->trackEnabled());
+                showToast(_nav->trackEnabled() ? "TRACK LOG ON" : "TRACK LOG OFF", _nav->trackEnabled() ? C_OK : C_WARN);
+                break;
+            case PM_OFF: setBacklight(false); break;
+            default: break;
+            }
+        }
+        _mode = MODE_MAIN;
+        break;
     case MODE_SETTINGS:
         if (_sel == S_BACK) {
             _mode = MODE_MAIN;
@@ -302,6 +334,10 @@ void Ui::onLong(Gnss &gnss, Battery &bat, Links &links, Trip &trip)
             if (_confirm && _sel == S_POWER) powerOff(gnss, links);
             if (_confirm && _sel == S_GPSRESET) gnss.coldStart();
             if (_confirm && _sel == S_FORGET) links.clearBonds();
+            if (_confirm && _sel == S_TRKCLEAR && _nav) {
+                bool ok = _nav->clearTrack();
+                showToast(ok ? "TRACK CLEARED" : "CLEAR FAILED", ok ? C_OK : C_BAD);
+            }
         } else {
             settingsSave();
             if (_sel == S_RATE) gnss.applyRate();
@@ -357,6 +393,7 @@ void Ui::update(Gnss &gnss, Battery &bat, Links &links, Trip &trip, NavSource &n
             if (!_bl) setBacklight(true);
         }
     }
+    if (_mode == MODE_POS && _page != P_POS) _mode = MODE_MAIN;
     if (_mode == MODE_NAV && !nav.navState().active) _mode = MODE_MAIN; // stopped from the host while the menu was open
 
     // Empty battery: warn, then power off after a minute (unless USB powers the board).
@@ -384,6 +421,8 @@ void Ui::draw(Gnss &gnss, Battery &bat, Links &links, Trip &trip)
     cv->fillScreen(C_BG);
     if (_mode == MODE_NAV) {
         screenNavMenu();
+    } else if (_mode == MODE_POS) {
+        screenPosMenu(gnss);
     } else if (_mode != MODE_MAIN) {
         screenSettings();
     } else {
@@ -401,6 +440,7 @@ void Ui::draw(Gnss &gnss, Battery &bat, Links &links, Trip &trip)
         banner(gnss, bat);
     }
     statusBar(gnss, bat, links);
+    drawToast();
     pairingOverlay(links);
     tft.drawRGBBitmap(0, 0, cv->getBuffer(), W(), H());
 }
@@ -510,7 +550,7 @@ void Ui::statusBar(Gnss &gnss, Battery &bat, Links &links)
     text(3, 4, 1, col, b);
 
     // page dots (the settings screens keep the Settings dot lit)
-    uint8_t cur = _mode == MODE_MAIN ? _page : _mode == MODE_NAV ? P_NAV : P_SET;
+    uint8_t cur = _mode == MODE_MAIN ? _page : _mode == MODE_NAV ? P_NAV : _mode == MODE_POS ? P_POS : P_SET;
     int dx = pt ? W() - 3 - (PAGES * 8) + 4 : 70;
     int dy = pt ? 21 : 7;
     for (uint8_t i = 0; i < PAGES; i++)
@@ -571,6 +611,7 @@ void Ui::pagePosition(Gnss &gnss)
         textR(236, 108, 1, C_DIM, b);
         if (g.location.isValid()) snprintf(b, sizeof b, "age %us", (unsigned)(g.location.age() / 1000)); else b[0] = 0;
         textR(236, 120, 1, C_DIM, b);
+        text(4, 124, 1, C_DIM, "hold: mark");
     } else {
         text(4, 108, 1, C_DIM, "ALTITUDE");
         text(4, 118, 2, C_ACC, b);
@@ -590,6 +631,7 @@ void Ui::pagePosition(Gnss &gnss)
         text(4, 214, 1, C_DIM, b);
         if (g.location.isValid()) snprintf(b, sizeof b, "age %us", (unsigned)(g.location.age() / 1000)); else b[0] = 0;
         textR(W() - 4, 214, 1, C_DIM, b);
+        textC(W() / 2, H() - 10, 1, C_DIM, "hold: mark");
     }
 }
 
@@ -785,6 +827,10 @@ void Ui::pageTrip(Trip &trip)
         snprintf(b, sizeof b, "TOTAL   %s", d);
         text(6, 110, 1, C_FG, b);
         text(150, 122, 1, C_DIM, "hold: reset");
+        if (_nav) {
+            snprintf(b, sizeof b, "LOG %lu pts", (unsigned long)_nav->trackCount());
+            text(6, 122, 1, C_DIM, b);
+        }
     } else {
         text(4, 34, 1, C_DIM, "DISTANCE");
         textFit(4, 44, 3, C_FG, b);
@@ -800,6 +846,10 @@ void Ui::pageTrip(Trip &trip)
         text(4, 184, 1, C_DIM, "TOTAL");
         fmtDur(d, sizeof d, trip.elapsedSec());
         text(4, 194, 2, C_FG, d);
+        if (_nav) {
+            snprintf(b, sizeof b, "LOG %lu pts", (unsigned long)_nav->trackCount());
+            text(4, 218, 1, C_DIM, b);
+        }
         textC(W() / 2, H() - 10, 1, C_DIM, "hold: reset");
     }
 }
@@ -1033,6 +1083,45 @@ void Ui::pageNav()
     }
 }
 
+void Ui::showToast(const char *text, uint16_t color)
+{
+    strncpy(_toast, text, sizeof _toast - 1);
+    _toast[sizeof _toast - 1] = 0;
+    _toastColor = color;
+    _toastMs = millis() ? millis() : 1;
+    _lastActivity = millis();
+}
+
+// A short confirmation over the bottom of whatever page is showing.
+void Ui::drawToast()
+{
+    if (!_toastMs) return;
+    if (millis() - _toastMs > 2500) { _toastMs = 0; return; }
+    int h = 30, y = H() - h - 4;
+    cv->fillRoundRect(6, y, W() - 12, h, 6, C_BG);
+    cv->drawRoundRect(6, y, W() - 12, h, 6, _toastColor);
+    textCFit(W() / 2, y + h / 2 - 7, 2, _toastColor, fold(_toast));
+}
+
+void Ui::screenPosMenu(Gnss &gnss)
+{
+    int top = portrait() ? 30 : 17;
+    int xc = W() / 2;
+    char b[40];
+    textC(xc, top + 4, 1, C_DIM, "POSITION");
+    bool fix = gnss.fix();
+    uint32_t n = _nav ? _nav->trackCount() : 0;
+    snprintf(b, sizeof b, "%s  |  LOG %s %lu", fix ? "fix OK" : "no fix", _nav && _nav->trackEnabled() ? "ON" : "OFF", (unsigned long)n);
+    textCFit(xc, top + (portrait() ? 22 : 18), 1, fix ? C_FG : C_WARN, b);
+    static const char *names[PM_ITEMS] = {"MARK HERE", "TRACK", "SCREEN OFF", "BACK"};
+    char item[20];
+    if (_posSel == PM_TRACK) snprintf(item, sizeof item, "TRACK %s", _nav && _nav->trackEnabled() ? "OFF" : "ON");
+    else strcpy(item, names[_posSel % PM_ITEMS]);
+    textGC(xc, top + (H() - top) / 2 - 4, 3, _posSel == PM_MARK ? C_ACC : C_FG, item);
+    textCFit(xc, H() - 22, 1, C_DIM, "press: next");
+    textCFit(xc, H() - 11, 1, C_DIM, "hold: do it");
+}
+
 void Ui::screenNavMenu()
 {
     const nav::State &s = _nav->navState();
@@ -1073,7 +1162,7 @@ void Ui::screenSettings()
     int xc = W() / 2;
     char b[24];
     static const char *names[SET_ITEMS] = {"ORIENTATION", "BRIGHTNESS", "NIGHT MODE", "SCREEN OFF", "FIX LED", "COORDINATES", "TIME ZONE",
-                                          "SPEED ALARM", "GPS RATE", "GPS RESET", "LOW BATTERY", "BLE PIN", "FORGET PAIRED", "POWER OFF", "BACK"};
+                                          "SPEED ALARM", "GPS RATE", "GPS RESET", "LOW BATTERY", "BLE PIN", "TRACK LOG", "CLEAR TRACK", "FORGET PAIRED", "POWER OFF", "BACK"};
     snprintf(b, sizeof b, "SETTINGS %u/%u", _sel + 1, SET_ITEMS);
     textC(xc, top + 4, 1, C_DIM, b);
     textCFit(xc, top + (portrait() ? 22 : 18), 2, C_ACC, names[_sel]);
@@ -1103,8 +1192,10 @@ void Ui::screenSettings()
     case S_RATE: snprintf(v, sizeof v, "%u Hz", kRateHz[g.rateIdx % 3]); break;
     case S_LOWBAT: strcpy(v, g.lowBatOff ? "AUTO OFF" : "WARN ONLY"); break;
     case S_BLEPIN: strcpy(v, g.blePin ? "ON" : "OFF"); vc = g.blePin ? C_OK : C_WARN; break;
+    case S_TRACK: strcpy(v, g.trackLog ? "ON" : "OFF"); vc = g.trackLog ? C_OK : C_WARN; break;
     case S_GPSRESET:
     case S_FORGET:
+    case S_TRKCLEAR:
     case S_POWER:
         if (edit) { strcpy(v, _confirm ? "YES" : "NO"); vc = _confirm ? C_BAD : C_OK; }
         else strcpy(v, "...");
@@ -1119,7 +1210,7 @@ void Ui::screenSettings()
     if (edit) {
         if (isConfirmItem(_sel)) {
             h1 = "press: NO / YES";
-            h2 = !_confirm ? "hold: cancel" : _sel == S_POWER ? "hold: POWER OFF" : _sel == S_FORGET ? "hold: FORGET ALL" : "hold: COLD START";
+            h2 = !_confirm ? "hold: cancel" : _sel == S_POWER ? "hold: POWER OFF" : _sel == S_FORGET ? "hold: FORGET ALL" : _sel == S_TRKCLEAR ? "hold: CLEAR TRACK" : "hold: COLD START";
         } else {
             h1 = "press: change";
             h2 = "hold: save, back";

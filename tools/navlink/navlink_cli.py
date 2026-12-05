@@ -9,6 +9,7 @@
   navlink_cli.py --usb COM13 put-gpx hike.gpx --tracks      (routes; tracks are simplified to fit the device)
   navlink_cli.py --usb COM13 routes | route-get ID | route-rm ID | follow ID [--reverse] [--start nearest|first|N]
   navlink_cli.py --usb COM13 next | prev | restart | reverse
+  navlink_cli.py --usb COM13 trk-info | trk-get walk.gpx [--waypoints] | trk-clear | trk-on | trk-off
 
 Needs pyserial for USB and bleak for Bluetooth (pip install pyserial bleak).
 """
@@ -288,6 +289,13 @@ def run(c, argv, out=print):
     rm.add_argument("--all", action="store_true")
     for name in ("stop", "pause", "resume"):
         sub.add_parser(name)
+    sub.add_parser("trk-info")
+    tg = sub.add_parser("trk-get")
+    tg.add_argument("file", help="GPX file to write")
+    tg.add_argument("--waypoints", action="store_true", help="also write the device's waypoints (marks included)")
+    sub.add_parser("trk-clear")
+    sub.add_parser("trk-on")
+    sub.add_parser("trk-off")
     cf = sub.add_parser("cfg")
     cf.add_argument("pairs", nargs="*", help="key=value with key in " + ", ".join(n.CFG_KEYS))
     w = sub.add_parser("watch")
@@ -369,6 +377,22 @@ def run(c, argv, out=print):
     elif a.cmd in ("stop", "pause", "resume"):
         c.request(n.NAV_CTRL, n.nav_ctrl({"stop": n.NAV_STOP, "pause": n.NAV_PAUSE, "resume": n.NAV_RESUME}[a.cmd]))
         out("ok")
+    elif a.cmd == "trk-info":
+        i = n.decode_trk_info(c.request(n.TRK_INFO)[1])
+        fmt = lambda t: time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(t)) if t else "unknown"
+        out("track log %s: %d of %d points, first %s, last %s" % ("on" if i["enabled"] else "off", i["count"], i["capacity"], fmt(i["first_time"]), fmt(i["last_time"])))
+    elif a.cmd == "trk-get":
+        info, pts = c.read_track()
+        wps = all_waypoints(c) if a.waypoints else []
+        gpx.write_gpx(a.file, pts, wps)
+        out("%d point(s), %d segment(s)%s written to %s" % (len(pts), sum(1 for p in pts if p["segment_start"]) or (1 if pts else 0),
+                                                           (", %d waypoint(s)" % len(wps)) if a.waypoints else "", a.file))
+    elif a.cmd == "trk-clear":
+        c.request(n.TRK_CLEAR)
+        out("track log cleared")
+    elif a.cmd in ("trk-on", "trk-off"):
+        c.request(n.TRK_SET, bytes([1 if a.cmd == "trk-on" else 0]))
+        out("track log %s" % ("on" if a.cmd == "trk-on" else "off"))
     elif a.cmd == "cfg":
         if a.pairs:
             kv = {}

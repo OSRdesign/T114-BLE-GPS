@@ -27,6 +27,7 @@ enum Type : uint8_t {
     T_NAV_GOTO = 0x30, T_NAV_ROUTE = 0x31, T_NAV_CTRL = 0x32, T_NAV_STATE_GET = 0x33,
     T_NAV_STATE = 0x40, T_EVENT = 0x41,
     T_CFG_SET = 0x50, T_CFG_GET = 0x51,
+    T_TRK_INFO = 0x60, T_TRK_READ = 0x61, T_TRK_CLEAR = 0x62, T_TRK_SET = 0x63,
 };
 
 enum Status : uint8_t {
@@ -122,6 +123,10 @@ private:
     size_t n_ = 0;
     uint32_t rev_ = 0;
 };
+
+// "Mark here": a waypoint made on the device. Id has bit 31 set and counts up (Mark 1, Mark 2, ...), never reusing a
+// number that is still in the store. S_FULL when the store has no room.
+Status markWaypoint(WaypointStore &s, double lat, double lon, int altM, Waypoint *out = nullptr);
 
 // ---- routes ----
 // Wire point: lat i32, lon i32, flags u8, label str (at most 12 bytes). Stored point: fixed 21 bytes, label zero padded,
@@ -222,6 +227,26 @@ struct Caps {
     uint32_t storeCapacity = 0; // bytes of the persisted state, 0 = unlimited (tests)
 };
 
+// The track log as the protocol server sees it (implemented on the device over tracklog.h, by a fake in the tests).
+struct TrackInfo {
+    uint32_t count = 0, capacity = 0, firstTime = 0, lastTime = 0;
+    bool enabled = false;
+};
+struct TrackPoint15 { // wire form of a point
+    int32_t lat, lon;
+    uint32_t time;
+    int16_t alt;
+    uint8_t flags; // bit 0 segment start, bit 7 damaged record
+};
+class TrackAccess {
+public:
+    virtual ~TrackAccess() {}
+    virtual void info(TrackInfo &i) = 0;
+    virtual bool read(uint32_t index, TrackPoint15 &p) = 0; // false: out of range
+    virtual bool clear() = 0;
+    virtual bool setEnabled(bool on) = 0;
+};
+
 class Server {
 public:
     typedef void (*Emit)(void *ctx, uint8_t channel, const uint8_t *frame, size_t len);
@@ -232,6 +257,8 @@ public:
     Server(WaypointStore &s, RouteStore &r, nav::Engine &e, const Caps &c, Emit emit, void *ctx)
         : store_(s), routes_(r), eng_(e), caps_(c), emit_(emit), ctx_(ctx) {}
     void setPersist(PersistFn fn, void *ctx) { persist_ = fn; persistCtx_ = ctx; }
+    void setTrack(TrackAccess *t) { track_ = t; if (t) caps_.features |= F_TRACKLOG; }
+    void localStoreChange() { dirty_ = true; storeChanged(); } // the device itself changed the waypoints (mark here)
 
     void handle(uint8_t channel, const Frame &f, uint32_t nowMs);  // process one request, answer on `channel`
     void tick(uint32_t nowMs);                                      // 1 Hz NAV_STATE to the channels that asked
@@ -264,7 +291,9 @@ private:
     void navCtrl(uint8_t ch, const Frame &f, uint32_t now);
     void cfgSet(uint8_t ch, const Frame &f);
     void cfgGet(uint8_t ch, const Frame &f);
+    void trk(uint8_t ch, const Frame &f);
 
+    TrackAccess *track_ = nullptr;
     WaypointStore &store_;
     RouteStore &routes_;
     nav::Engine &eng_;

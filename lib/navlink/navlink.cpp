@@ -1,4 +1,5 @@
 #include "navlink.h"
+#include <stdio.h>
 #include <string.h>
 
 namespace navlink {
@@ -216,6 +217,25 @@ Status WaypointStore::put(const Waypoint &w)
     wp_[n_++] = w;
     rev_++;
     return S_OK;
+}
+
+Status markWaypoint(WaypointStore &s, double lat, double lon, int altM, Waypoint *out)
+{
+    uint32_t n = 0;
+    for (size_t i = 0; i < s.count(); i++) {
+        uint32_t id = s.at(i)->id;
+        if ((id & 0x80000000u) && (id & 0x7FFFFFFFu) > n) n = id & 0x7FFFFFFFu;
+    }
+    n++;
+    Waypoint w;
+    w.id = 0x80000000u | n;
+    w.lat = (int32_t)(lat * 1e7 + (lat < 0 ? -0.5 : 0.5));
+    w.lon = (int32_t)(lon * 1e7 + (lon < 0 ? -0.5 : 0.5));
+    w.alt = altM < -32767 ? (int16_t)-32768 : altM > 32767 ? (int16_t)32767 : (int16_t)altM;
+    snprintf(w.name, sizeof w.name, "Mark %u", (unsigned)n);
+    Status st = s.put(w);
+    if (st == S_OK && out) *out = w;
+    return st;
 }
 
 size_t WaypointStore::del(uint32_t id)
@@ -999,6 +1019,64 @@ void Server::cfgSet(uint8_t ch, const Frame &f)
     reply(ch, f.type, f.seq, S_OK);
 }
 
+// Track log: INFO -> count u32, capacity u32, flags u8 (bit 0 enabled), first time u32, last time u32.
+// READ(start u32, max u8) -> start u32, n u8, n x 15 bytes (lat i32, lon i32, time u32, alt i16, flags u8).
+// CLEAR, SET(enabled u8).
+void Server::trk(uint8_t ch, const Frame &f)
+{
+    if (!track_) { reply(ch, f.type, f.seq, S_UNKNOWN_TYPE); return; }
+    Reader r(f.payload, f.len);
+    uint8_t b[kMaxPayload - 1];
+    Writer w(b, sizeof b);
+    switch (f.type) {
+    case T_TRK_INFO: {
+        TrackInfo i;
+        track_->info(i);
+        w.u32(i.count);
+        w.u32(i.capacity);
+        w.u8(i.enabled ? 1 : 0);
+        w.u32(i.firstTime);
+        w.u32(i.lastTime);
+        reply(ch, f.type, f.seq, S_OK, b, w.n);
+        return;
+    }
+    case T_TRK_READ: {
+        uint32_t start = r.u32();
+        uint8_t maxN = r.u8();
+        if (!r.ok) { reply(ch, f.type, f.seq, S_MALFORMED); return; }
+        const uint8_t perFrame = (uint8_t)((sizeof b - 5) / 15); // 14
+        if (!maxN || maxN > perFrame) maxN = perFrame;
+        w.u32(start);
+        size_t nAt = w.n;
+        w.u8(0);
+        uint8_t n = 0;
+        TrackPoint15 p;
+        while (n < maxN && track_->read(start + n, p)) {
+            w.u32((uint32_t)p.lat);
+            w.u32((uint32_t)p.lon);
+            w.u32(p.time);
+            w.u16((uint16_t)p.alt);
+            w.u8(p.flags);
+            n++;
+        }
+        b[nAt] = n;
+        reply(ch, f.type, f.seq, S_OK, b, w.n);
+        return;
+    }
+    case T_TRK_CLEAR:
+        reply(ch, f.type, f.seq, track_->clear() ? S_OK : S_INTERNAL);
+        return;
+    case T_TRK_SET: {
+        uint8_t on = r.u8();
+        if (!r.ok) { reply(ch, f.type, f.seq, S_MALFORMED); return; }
+        if (on > 1) { reply(ch, f.type, f.seq, S_BAD_PARAM); return; }
+        reply(ch, f.type, f.seq, track_->setEnabled(on != 0) ? S_OK : S_INTERNAL);
+        return;
+    }
+    default: reply(ch, f.type, f.seq, S_UNKNOWN_TYPE); return;
+    }
+}
+
 void Server::cfgGet(uint8_t ch, const Frame &f)
 {
     Reader r(f.payload, f.len);
@@ -1057,6 +1135,7 @@ void Server::handle(uint8_t ch, const Frame &f, uint32_t now)
     }
     case T_CFG_SET: cfgSet(ch, f); break;
     case T_CFG_GET: cfgGet(ch, f); break;
+    case T_TRK_INFO: case T_TRK_READ: case T_TRK_CLEAR: case T_TRK_SET: trk(ch, f); break;
     default: reply(ch, f.type, f.seq, S_UNKNOWN_TYPE); break; // track log, device-to-host types
     }
 }

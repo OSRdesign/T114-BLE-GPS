@@ -16,6 +16,7 @@ struct Settings {
     uint8_t rateIdx = 0;             // index into kRateHz
     bool lowBatOff = true;           // power off automatically on an empty battery
     bool blePin = true;              // BLE needs pairing with a PIN shown on the screen
+    bool trackLog = true;            // record the track while moving
 };
 
 extern Settings g_settings;

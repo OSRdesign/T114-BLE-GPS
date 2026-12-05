@@ -11,6 +11,7 @@
 #endif
 #include "nav.h"
 #include "navlink.h"
+#include "tracklog.h"
 
 static navlink::WaypointStore store;
 static navlink::RouteStore routes;
@@ -65,6 +66,46 @@ static navlink::Caps makeCaps()
     return c;
 }
 
+// Track log over a fake flash that survives TEST_REBOOT, like the real region. The "enabled" flag is a setting on the device.
+struct SimFlash : navlink::FlashIO {
+    std::vector<uint8_t> m;
+    explicit SimFlash(size_t pages) : m(pages * navlink::kTrkPage, 0xFF) {}
+    const uint8_t *mem(uint32_t o) override { return m.data() + o; }
+    bool erase(uint32_t o) override { memset(m.data() + o, 0xFF, navlink::kTrkPage); return true; }
+    bool write(uint32_t o, const void *d, size_t n) override
+    {
+        for (size_t i = 0; i < n; i++) m[o + i] &= ((const uint8_t *)d)[i];
+        return true;
+    }
+};
+static uint8_t trkPages = 4;
+static SimFlash simFlash(64);
+static navlink::TrackLog trackLog;
+static navlink::TrackRecorder recorder;
+static bool trackEnabled = true;
+
+struct SimTrack : navlink::TrackAccess {
+    void info(navlink::TrackInfo &i) override
+    {
+        i.count = trackLog.count();
+        i.capacity = trackLog.capacity();
+        i.firstTime = trackLog.firstTime();
+        i.lastTime = trackLog.lastTime();
+        i.enabled = trackEnabled;
+    }
+    bool read(uint32_t index, navlink::TrackPoint15 &p) override
+    {
+        navlink::TrackPoint t;
+        if (!trackLog.read(index, t)) return false;
+        p.lat = t.lat; p.lon = t.lon; p.time = t.time; p.alt = t.alt; p.flags = t.flags;
+        return true;
+    }
+    bool clear() override { recorder.breakSegment(); return trackLog.clear(); }
+    bool setEnabled(bool on) override { trackEnabled = on; if (!on) recorder.breakSegment(); return true; }
+};
+static SimTrack simTrack;
+static uint32_t simUnix = 1700000000u; // virtual UTC, advances with the virtual clock
+
 static navlink::Server server(store, routes, engine, makeCaps(), emit, nullptr);
 
 static void drainEvents()
@@ -81,6 +122,10 @@ static void advance(uint32_t ms)
         engine.update(fix);
         drainEvents();
         server.tick(now);
+        if (now % 1000 == 0) simUnix++;
+        navlink::TrackPoint tp;
+        if (trackEnabled && recorder.feed(fix.valid, fix.lat, fix.lon, fix.speedMs, fix.courseValid, fix.courseDeg, fix.hdop, 100, simUnix, now, tp))
+            trackLog.append(tp);
     }
 }
 
@@ -99,6 +144,9 @@ int main()
     _setmode(1, _O_BINARY);
 #endif
     server.setPersist(persistNow, nullptr);
+    server.setTrack(&simTrack);
+    if (const char *e = getenv("NAVLINK_SIM_TRK_PAGES")) trkPages = (uint8_t)atoi(e);
+    trackLog.begin(simFlash, trkPages);
     navlink::FrameParser parser;
     navlink::Frame f;
     int c;
@@ -122,10 +170,22 @@ int main()
         } else if (f.type == 0x7D && f.len == 1) { // TEST_FAIL_SAVE: the next save fails
             failNextSave = f.payload[0] != 0;
             ack(f.type, f.seq);
+        } else if (f.type == 0x7B) { // TEST_MARK: the mark-here action with the current fix; reply status 0 ok, 1 no fix, 2 full
+            uint8_t st = 0;
+            if (!fix.valid) st = 1;
+            else if (navlink::markWaypoint(store, fix.lat, fix.lon, 100) != navlink::S_OK) st = 2;
+            else server.localStoreChange();
+            if (server.takeDirty()) persistNow(nullptr);
+            uint8_t buf[navlink::kMaxEncoded];
+            size_t n = navlink::encodeFrame(f.type | 0x80, f.seq, &st, 1, buf, sizeof buf);
+            emit(nullptr, 0, buf, n);
         } else if (f.type == 0x7C) { // TEST_REBOOT: RAM is lost, the state comes back from the saved copy
             store = navlink::WaypointStore();
             routes = navlink::RouteStore();
             engine = nav::Engine();
+            trackLog = navlink::TrackLog();
+            trackLog.begin(simFlash, trkPages);
+            recorder.breakSegment();
             bool ok = true;
             if (cur >= 0) ok = navlink::loadState(store, routes, engine, slot[cur].data(), slot[cur].size());
             uint8_t b[2] = {ok ? (uint8_t)0 : (uint8_t)1, (uint8_t)saves};

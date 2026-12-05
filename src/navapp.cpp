@@ -1,6 +1,7 @@
 #include "navapp.h"
 #include "config.h"
 #include "flashstore.h"
+#include "settings.h"
 #include <Adafruit_LittleFS.h>
 #include <InternalFileSystem.h>
 
@@ -40,6 +41,61 @@ void NavApp::emit(uint8_t channel, const uint8_t *frame, size_t len)
     _links->navSend(channel, frame, len);
 }
 
+struct TrackAccessImpl : navlink::TrackAccess {
+    NavApp &a;
+    explicit TrackAccessImpl(NavApp &app) : a(app) {}
+    void info(navlink::TrackInfo &i) override
+    {
+        i.count = a.trackCount();
+        i.capacity = a.trackCapacity();
+        i.enabled = a.trackEnabled();
+        if (a._trkOk) {
+            i.firstTime = a._trk.firstTime();
+            i.lastTime = a._trk.lastTime();
+        }
+    }
+    bool read(uint32_t index, navlink::TrackPoint15 &p) override
+    {
+        navlink::TrackPoint t;
+        if (!a._trkOk || !a._trk.read(index, t)) return false;
+        p.lat = t.lat; p.lon = t.lon; p.time = t.time; p.alt = t.alt; p.flags = t.flags;
+        return true;
+    }
+    bool clear() override { return a.clearTrack(); }
+    bool setEnabled(bool on) override { a.setTrackEnabled(on); return true; }
+};
+static TrackAccessImpl *g_trkAccess = nullptr;
+
+bool NavApp::trackEnabled() const { return g_settings.trackLog; }
+
+void NavApp::setTrackEnabled(bool on)
+{
+    if (g_settings.trackLog == on) return;
+    g_settings.trackLog = on;
+    settingsSave();
+    _rec.breakSegment(); // the next point starts a new segment
+}
+
+bool NavApp::clearTrack()
+{
+    if (!_trkOk) return false;
+    _rec.breakSegment();
+    return _trk.clear();
+}
+
+NavSource::MarkResult NavApp::markHere(char *name, size_t cap)
+{
+    if (!_fixMs || millis() - _fixMs > 3000) return MARK_NO_FIX;
+    navlink::Waypoint w;
+    if (navlink::markWaypoint(_store, _fixLat, _fixLon, _fixAlt, &w) != navlink::S_OK) return MARK_FULL;
+    _server->localStoreChange();
+    if (name && cap) {
+        strncpy(name, w.name, cap - 1);
+        name[cap - 1] = 0;
+    }
+    return MARK_OK;
+}
+
 void NavApp::begin(Links &links)
 {
     _links = &links;
@@ -60,6 +116,9 @@ void NavApp::begin(Links &links)
     _server->setPersist(persistThunk, nullptr);
     g_flash.begin();
     load();
+    _trkOk = _trk.begin(_trkFlash, NrfTrackFlash::kPages);
+    g_trkAccess = new TrackAccessImpl(*this);
+    if (_trkOk) _server->setTrack(g_trkAccess);
 }
 
 void NavApp::load()
@@ -281,6 +340,19 @@ void NavApp::update(Gnss &gnss, Links &links)
         }
         f.ms = now;
         _engine.update(f);
+        if (f.valid) {
+            _fixMs = now;
+            _fixLat = f.lat;
+            _fixLon = f.lon;
+            _fixAlt = g.altitude.isValid() ? (int)(g.altitude.meters() + (g.altitude.meters() < 0 ? -0.5 : 0.5)) : -32768;
+        }
+        if (_trkOk && g_settings.trackLog) {
+            uint32_t unixT = 0;
+            if (g.date.isValid() && g.time.isValid())
+                unixT = navlink::unixTime(g.date.year(), g.date.month(), g.date.day(), g.time.hour(), g.time.minute(), g.time.second());
+            navlink::TrackPoint tp;
+            if (_rec.feed(f.valid, f.lat, f.lon, f.speedMs, f.courseValid, f.courseDeg, f.hdop, _fixAlt, unixT, now, tp)) _trk.append(tp);
+        }
     }
 
     pumpGuidance(gnss, links, now);

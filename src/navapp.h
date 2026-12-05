@@ -6,6 +6,8 @@
 #include "navlink.h"
 #include "lnsnav.h"
 #include "navnmea.h"
+#include "tracklog.h"
+#include "trackflash.h"
 
 // Glue between the GNSS, the navigation engine, the NavLink protocol server and the two transports (USB, BLE),
 // plus persistence of waypoints, settings and the active target in the internal flash.
@@ -23,6 +25,12 @@ public:
     bool nextPoint() override;
     bool previousPoint() override;
     bool reverseRoute() override;
+    MarkResult markHere(char *name, size_t cap) override;
+    uint32_t trackCount() const override { return _trkOk ? _trk.count() : 0; }
+    uint32_t trackCapacity() const override { return _trkOk ? _trk.capacity() : 0; }
+    bool trackEnabled() const override;
+    void setTrackEnabled(bool on) override;
+    bool clearTrack() override;
 
     bool arrivedRecently(uint32_t ms) const; // for the LED
     size_t waypointCount() const { return _store.count(); }
@@ -38,6 +46,14 @@ private:
     void pumpChannel(uint8_t ch, Links &links, uint32_t now);
     void pumpGuidance(Gnss &gnss, Links &links, uint32_t now); // NMEA RMB/XTE/WPL, LNS Navigation, LN Control Point
     friend struct LnsHostImpl;
+    friend struct TrackAccessImpl;
+    NrfTrackFlash _trkFlash;
+    navlink::TrackLog _trk;
+    navlink::TrackRecorder _rec;
+    bool _trkOk = false;
+    uint32_t _fixMs = 0; // when the last valid fix was seen
+    double _fixLat = 0, _fixLon = 0;
+    int _fixAlt = 0;
     uint32_t _guideMs = 0;
 
     navlink::WaypointStore _store;

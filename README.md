@@ -40,6 +40,7 @@ Main carousel (9 pages: position, navigate, speed, GNSS, time and sun, trip, lin
 | hold, speed page | cycle km/h, mph, kn (also changes altitude, trip and speed alarm units) |
 | hold, trip page | reset the trip |
 | hold, settings page | open the settings carousel |
+| hold, position page | menu: mark here, track log on / off, screen off, back |
 | hold, navigate page with a target | navigation menu: pause / resume, stop, back |
 | hold, other pages | screen off |
 
@@ -60,6 +61,8 @@ The last screen, Back, leaves the settings on hold.
 | GPS rate | 1, 5, 10 Hz (applied on save). Above 1 Hz the receiver is moved to 115200 baud and only GGA and RMC are sent every fix, GSA, GSV and VTG once a second. |
 | GPS reset | cold start: forget almanac and position (short toggles NO / YES, hold confirms) |
 | BLE PIN | on (default): a client must pair with the PIN shown on the screen before it gets data; off: open, no pairing |
+| Track log | on (default) / off: record the track while moving (see below) |
+| Clear track | erase the logged track (short toggles NO / YES, hold confirms) |
 | Forget paired | forget every paired device (short toggles NO / YES, hold confirms) |
 | Low battery | warning banner at 15 %; "auto off" also powers the board off after a minute at about 2 % (not while USB powers it) |
 | Power off | short toggles NO / YES, hold confirms. Everything is switched off (GPS, screen, BLE), the board goes into nRF52 System OFF (under 1 uA). Press **RST once** to boot it again (a double press enters the bootloader). The user button cannot wake it: it is also the bootloader's DFU button, so waking from it would enter OTA mode. |
@@ -134,6 +137,14 @@ and Nordic UART, and on a paired Bluetooth link the standard LNS **Navigation** 
 ETA) plus a subset of the **LN Control Point** (start, stop, pause, continue, skip, nearest, list and select routes), so
 OpenCPN-class software and LNS clients can show and steer it without knowing NavLink. See `docs/NAVLINK.md` section 7.
 
+**Mark here and the track log (since 0.7).** Hold the button on the POSITION page: *MARK HERE* stores a waypoint named
+`Mark 1`, `Mark 2`, ... at the current fix (the host sees it in the waypoint list and can go to it), and *TRACK* switches
+the log. While moving with a fix the device records a point about every 10 m (sooner in turns) into a 128 KB flash ring
+that keeps the last 8160 points, survives firmware updates and a power cut, and is exported with `trk-get` as GPX with
+time and altitude. The TRIP page shows how many points are logged. Details: `docs/NAVLINK.md` section 6.3.1.
+
+![Mark here and track log](docs/renders/mark-landscape.png)
+
 ![Route following, landscape](docs/renders/route-landscape.png)
 
 ![Navigation, landscape](docs/renders/navigation-landscape.png)
@@ -144,6 +155,7 @@ python tools/navlink/navlink_cli.py --usb COM13 goto-id <id>      # or: goto 48.
 python tools/navlink/navlink_cli.py --usb COM13 put-gpx hike.gpx --tracks   # routes and simplified tracks
 python tools/navlink/navlink_cli.py --usb COM13 routes   # then: follow <id> [--reverse] [--start nearest], next, prev, reverse
 python tools/navlink/navlink_cli.py --ble state                   # pair the board in the OS first
+python tools/navlink/navlink_cli.py --usb COM13 trk-get walk.gpx --waypoints   # the track log (and marks) as GPX
 ```
 
 Over Bluetooth NavLink always needs the paired (PIN) link. Design and protocol:

@@ -70,6 +70,19 @@ struct FakeNav : NavSource {
     bool nextPoint() override { return eng.next(g_ms); }
     bool previousPoint() override { return eng.previous(g_ms); }
     bool reverseRoute() override { return eng.reverseRoute(g_ms); }
+    MarkResult markResult = MARK_OK;
+    bool trkOn = true;
+    uint32_t trkN = 1234;
+    MarkResult markHere(char *name, size_t cap) override
+    {
+        if (markResult == MARK_OK) snprintf(name, cap, "Mark 4");
+        return markResult;
+    }
+    uint32_t trackCount() const override { return trkN; }
+    uint32_t trackCapacity() const override { return 8160; }
+    bool trackEnabled() const override { return trkOn; }
+    void setTrackEnabled(bool on) override { trkOn = on; }
+    bool clearTrack() override { trkN = 0; return true; }
     void pump()
     {
         nav::Event e;
@@ -256,6 +269,39 @@ static void routeScenes(const char *dir, const char *rn)
     fakeNav.stopNav();
 }
 
+// mark here and the track log: the position menu, the confirmations
+static void markScenes(const char *dir, const char *rn)
+{
+    char name[64];
+    ui = Ui();
+    ui.begin();
+    ui._lastActivity = g_ms;
+    update();
+    press(true); // hold on the position page: menu
+    ui._lastActivity = g_ms;
+    snprintf(name, sizeof name, "mark_%s_menu", rn);
+    shot(dir, name);
+    press(false);
+    ui._lastActivity = g_ms;
+    snprintf(name, sizeof name, "mark_%s_menu_track", rn);
+    shot(dir, name);
+    press(false); press(false); press(false); // screen off, back, mark here
+    ui._lastActivity = g_ms;
+    press(true);
+    snprintf(name, sizeof name, "mark_%s_toast", rn);
+    shot(dir, name);
+    g_ms += 3000;
+    ui._lastActivity = g_ms;
+    fakeNav.markResult = NavSource::MARK_NO_FIX;
+    press(true); press(true);   // menu again, mark: no fix
+    snprintf(name, sizeof name, "mark_%s_nofix", rn);
+    shot(dir, name);
+    fakeNav.markResult = NavSource::MARK_OK;
+    g_ms += 3000;
+    ui._lastActivity = g_ms;
+    update();
+}
+
 static void navScenes(const char *dir, const char *rn)
 {
     char name[64];
@@ -353,6 +399,7 @@ int main(int argc, char **argv)
         }
         navScenes(dir, rotName[r]);
         routeScenes(dir, rotName[r]);
+        markScenes(dir, rotName[r]);
     }
 
     // settings carousel (landscape and portrait), with a few non-default values
@@ -368,12 +415,12 @@ int main(int argc, char **argv)
         update();
         for (int i = 0; i < 8; i++) press(false); // to the Settings page
         press(true);                              // open the carousel
-        for (int s = 0; s < 15; s++) {
+        for (int s = 0; s < 17; s++) {
             char name[64];
             snprintf(name, sizeof name, "set_%s_%d", rotName[r], s);
             shot(dir, name);
-            if (s != 14) {
-                bool confirm = s == 9 || s == 12 || s == 13;
+            if (s != 16) {
+                bool confirm = s == 9 || s == 13 || s == 14 || s == 15;
                 press(true); // edit
                 if (confirm) press(false); // NO -> YES
                 snprintf(name, sizeof name, "set_%s_%d_edit", rotName[r], s);

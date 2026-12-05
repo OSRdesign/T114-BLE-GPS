@@ -16,6 +16,7 @@ WP_PUT, WP_DEL, WP_LIST = 0x10, 0x11, 0x12
 RT_BEGIN, RT_POINTS, RT_END, RT_ABORT, RT_DEL, RT_LIST, RT_GET = 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26
 NAV_GOTO, NAV_ROUTE, NAV_CTRL, NAV_STATE_GET = 0x30, 0x31, 0x32, 0x33
 CFG_SET, CFG_GET = 0x50, 0x51
+TRK_INFO, TRK_READ, TRK_CLEAR, TRK_SET = 0x60, 0x61, 0x62, 0x63
 # device -> host, unsolicited (no response)
 NAV_STATE, EVENT = 0x40, 0x41
 
@@ -286,6 +287,27 @@ def rt_get(rid: int, start=0, count=0) -> bytes:
     return struct.pack("<IHB", rid, start, count)
 
 
+def trk_read(start: int, count: int = 0) -> bytes:
+    return struct.pack("<IB", start, count)
+
+
+def decode_trk_info(b: bytes) -> dict:
+    r = Reader(b)
+    return dict(count=r.take("I"), capacity=r.take("I"), enabled=bool(r.take("B") & 1), first_time=r.take("I") or None, last_time=r.take("I") or None)
+
+
+def decode_trk_read(b: bytes):
+    """-> (start, [point, ...]); a point is dict(lat, lon, time (unix s or None), alt (m or None), segment_start, damaged)."""
+    r = Reader(b)
+    start, n = r.take("I"), r.take("B")
+    pts = []
+    for _ in range(n):
+        lat, lon, t, alt, fl = r.take("i"), r.take("i"), r.take("I"), r.take("h"), r.take("B")
+        pts.append(dict(lat=lat / 1e7, lon=lon / 1e7, time=t or None, alt=None if alt == -32768 else alt,
+                        segment_start=bool(fl & 1), damaged=bool(fl & 0x80)))
+    return start, pts
+
+
 def decode_cfg(b: bytes) -> dict:
     r = Reader(b)
     return {r.take("H"): r.take("i") for _ in range(r.take("B"))}
@@ -357,6 +379,20 @@ class Client:
                 else:
                     got.append((t, seq, payload))
         return got
+
+    def read_track(self, progress=None):
+        """All points of the device's track log, oldest first (damaged records are dropped). -> (info, points)"""
+        info = decode_trk_info(self.request(TRK_INFO)[1])
+        pts, pos = [], 0
+        while pos < info["count"]:
+            start, chunk = decode_trk_read(self.request(TRK_READ, trk_read(pos, 0))[1])
+            if start != pos or not chunk:
+                break
+            pts += chunk
+            pos += len(chunk)
+            if progress:
+                progress(pos, info["count"])
+        return info, [p for p in pts if not p["damaged"]]
 
     def upload_route(self, rid, name, points, loop=False, corridor_m=0, max_chunk=None):
         """points: list of route_point() records. Returns (length_m, store_rev). Resumes from the device's next_expected."""

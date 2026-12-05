@@ -13,7 +13,7 @@ public:
     void update(Gnss &gnss, Battery &bat, Links &links, Trip &trip, NavSource &nav);
     bool screenOn() const { return _bl; }
 private:
-    enum Mode : uint8_t { MODE_MAIN, MODE_SETTINGS, MODE_EDIT, MODE_NAV };
+    enum Mode : uint8_t { MODE_MAIN, MODE_SETTINGS, MODE_EDIT, MODE_NAV, MODE_POS };
 
     void setBacklight(bool on);
     void applyRotation();
@@ -36,6 +36,9 @@ private:
     uint8_t navMenuCount() const;
     uint8_t navMenuId(uint8_t i) const;
     void screenNavMenu();
+    void screenPosMenu(Gnss &gnss);
+    void showToast(const char *text, uint16_t color);
+    void drawToast();
     void drawArrow(int cx, int cy, int r, float deg, uint16_t color, bool filled);
     void pairingOverlay(Links &links);
     void pageSettingsEntry();
@@ -46,6 +49,10 @@ private:
     uint8_t _mode = MODE_MAIN;
     uint8_t _sel = 0;  // settings carousel screen
     uint8_t _navSel = 0; // navigation menu entry
+    uint8_t _posSel = 0; // position menu entry
+    char _toast[28] = "";
+    uint16_t _toastColor = 0;
+    uint32_t _toastMs = 0;
     NavSource *_nav = nullptr;
     uint32_t _navSerial = 0;
     bool _confirm = false;

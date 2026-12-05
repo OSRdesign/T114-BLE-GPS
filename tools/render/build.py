@@ -27,7 +27,7 @@ for p in (gfx, tgp):
 
 work = tempfile.mkdtemp(prefix="t114render-")
 exe = os.path.join(work, "render.exe" if os.name == "nt" else "render")
-cmd = ["zig", "c++", "-std=c++17", "-O1", "-w", "-DARDUINO=100", '-DFW_VERSION="0.6.0"',
+cmd = ["zig", "c++", "-std=c++17", "-O1", "-w", "-DARDUINO=100", '-DFW_VERSION="0.7.0"',
        "-I", os.path.join(HERE, "shim"), "-I", os.path.join(ROOT, "src"), "-I", os.path.join(ROOT, "lib", "geo"), "-I", os.path.join(ROOT, "lib", "navcore"), "-I", gfx, "-I", tgp,
        os.path.join(HERE, "render.cpp"), os.path.join(ROOT, "src", "ui.cpp"), os.path.join(ROOT, "src", "gnss.cpp"), os.path.join(ROOT, "lib", "geo", "geo.cpp"), os.path.join(ROOT, "lib", "navcore", "nav.cpp"),
        os.path.join(gfx, "Adafruit_GFX.cpp"), os.path.join(tgp, "TinyGPS++.cpp"), "-o", exe]
@@ -86,9 +86,9 @@ montage([("alert_night", "Night mode"), ("alert_speed", "Speed alarm (flashing b
         3, os.path.join(OUT, "alerts.png"), "Night mode and alerts")
 
 setn = ["Orientation", "Brightness", "Night mode", "Screen off", "Fix LED", "Coordinates", "Time zone", "Speed alarm", "GPS rate",
-        "GPS reset", "Low battery", "BLE PIN", "Forget paired", "Power off", "Back"]
+        "GPS reset", "Low battery", "BLE PIN", "Track log", "Clear track", "Forget paired", "Power off", "Back"]
 sets_l = [("set_land_%d" % i, n) for i, n in enumerate(setn)]
-sets_l += [("set_land_0_edit", "Orientation (editing)"), ("set_land_9_edit", "GPS reset (confirm)"), ("set_land_12_edit", "Forget paired (confirm)"), ("set_land_13_edit", "Power off (confirm)")]
+sets_l += [("set_land_0_edit", "Orientation (editing)"), ("set_land_9_edit", "GPS reset (confirm)"), ("set_land_13_edit", "Clear track (confirm)"), ("set_land_14_edit", "Forget paired (confirm)"), ("set_land_15_edit", "Power off (confirm)")]
 montage(sets_l, 4, os.path.join(OUT, "settings-landscape.png"), "Settings carousel, landscape: press = next, hold = edit")
 sets_p = [("set_port_0_edit", "Orientation (editing)"), ("set_port_5", "Coordinates"), ("set_port_6", "Time zone"),
           ("set_port_7", "Speed alarm"), ("set_port_9_edit", "GPS reset (confirm)")]
@@ -107,3 +107,8 @@ rtl = [("route_land_track", "Route: 22 m right of the line"), ("route_land_off_l
 montage(rtl, 3, os.path.join(OUT, "route-landscape.png"), "Route following, landscape")
 rtp = [("route_port_track", "On the route"), ("route_port_off_lit", "Off route"), ("route_port_menu", "Menu"), ("route_port_done", "Complete")]
 montage(rtp, 4, os.path.join(OUT, "route-portrait.png"), "Route following, portrait")
+mkl = [("mark_land_menu", "Hold on POSITION: menu"), ("mark_land_menu_track", "Menu: track log switch"), ("mark_land_toast", "Marked"), ("mark_land_nofix", "No fix: nothing marked"),
+       ("land_05_trip", "TRIP page shows the log size")]
+montage(mkl, 5, os.path.join(OUT, "mark-landscape.png"), "Mark here and track log, landscape")
+mkp = [("mark_port_menu", "Menu"), ("mark_port_menu_track", "Track log switch"), ("mark_port_toast", "Marked"), ("mark_port_nofix", "No fix")]
+montage(mkp, 4, os.path.join(OUT, "mark-portrait.png"), "Mark here and track log, portrait")

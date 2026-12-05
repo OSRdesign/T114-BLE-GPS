@@ -85,3 +85,42 @@ def fit(points, max_points, tol_m=10.0):
         tol_m *= 1.5
         pts = simplify(points, tol_m)
     return pts, tol_m
+
+
+def write_gpx(path, track_points, waypoints=(), name="T114 track"):
+    """Writes a GPX 1.1 file: the waypoints as <wpt>, the points as one <trk> with a <trkseg> per segment start."""
+    import datetime
+    from xml.sax.saxutils import escape
+
+    def stamp(t):
+        return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    out = ['<?xml version="1.0" encoding="UTF-8"?>',
+           '<gpx version="1.1" creator="T114 NavLink" xmlns="http://www.topografix.com/GPX/1/1">']
+    for w in waypoints:
+        out.append('  <wpt lat="%.7f" lon="%.7f">' % (w["lat"], w["lon"]))
+        if w.get("alt") is not None:
+            out.append("    <ele>%d</ele>" % w["alt"])
+        out.append("    <name>%s</name>" % escape(w["name"]))
+        out.append("  </wpt>")
+    if track_points:
+        out.append("  <trk>")
+        out.append("    <name>%s</name>" % escape(name))
+        open_seg = False
+        for p in track_points:
+            if p["segment_start"] or not open_seg:
+                if open_seg:
+                    out.append("    </trkseg>")
+                out.append("    <trkseg>")
+                open_seg = True
+            out.append('      <trkpt lat="%.7f" lon="%.7f">' % (p["lat"], p["lon"]))
+            if p.get("alt") is not None:
+                out.append("        <ele>%d</ele>" % p["alt"])
+            if p.get("time"):
+                out.append("        <time>%s</time>" % stamp(p["time"]))
+            out.append("      </trkpt>")
+        out.append("    </trkseg>")
+        out.append("  </trk>")
+    out.append("</gpx>")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(out) + "\n")

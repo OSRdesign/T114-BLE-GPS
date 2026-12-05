@@ -15,4 +15,13 @@ public:
     virtual bool nextPoint() = 0;     // routes only
     virtual bool previousPoint() = 0;
     virtual bool reverseRoute() = 0;
+    // Mark here: a waypoint at the current position. name receives "Mark n" on success.
+    enum MarkResult { MARK_OK, MARK_NO_FIX, MARK_FULL };
+    virtual MarkResult markHere(char *name, size_t cap) = 0;
+    // Track log
+    virtual uint32_t trackCount() const = 0;
+    virtual uint32_t trackCapacity() const = 0;
+    virtual bool trackEnabled() const = 0;
+    virtual void setTrackEnabled(bool on) = 0;
+    virtual bool clearTrack() = 0;
 };
