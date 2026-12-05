@@ -430,6 +430,136 @@ def track_section(c):
     c.request(n.WP_DEL, n.wp_del(everything=True))
 
 
+def nmea_in_section(c, t):
+    import nmea_oracle as o
+    sent = lambda body: o.py_sentence(body).encode()
+    wpl = lambda lat, lon, name: sent("GPWPL,%s,%s,%s" % (o.py_coord(lat, True), o.py_coord(lon, False), name))
+    sync = lambda: c.request(n.PING, b"")      # requests are handled in order: when it answers, the text before it was processed
+    listing = lambda: n.decode_wp_list(c.request(n.WP_LIST, n.wp_list())[1])[1]
+    routes = lambda: n.decode_rt_list(c.request(n.RT_LIST, n.rt_list())[1])[1]
+    c.request(n.WP_DEL, n.wp_del(everything=True))
+    c.request(n.RT_DEL, n.rt_del(everything=True))
+    c.request(n.STREAM_SET, bytes([2]))
+    c.events.clear()
+
+    # a waypoint in each quadrant
+    pts = [(48.8584, 2.2945, "Eiffel"), (-33.8568, 151.2153, "Sydney"), (40.6892, -74.0445, "Liberty"), (-22.9519, -43.2105, "Cristo")]
+    for la, lo, nm in pts:
+        t.write(wpl(la, lo, nm))
+    sync()
+    lst = listing()
+    assert [w["name"] for w in lst] == [p[2] for p in pts], lst
+    for w, p in zip(lst, pts):
+        assert abs(w["lat"] - p[0]) < 2e-6 and abs(w["lon"] - p[1]) < 2e-6, (w, p)
+        assert w["id"] & 0x80000000 == 0
+    c.pump(0.05)
+    assert c.events, "a store change was announced"
+    ids = [w["id"] for w in lst]
+    t.write(wpl(48.9, 2.3, "Eiffel"))                          # same name: moved, id kept, no duplicate
+    sync()
+    lst = listing()
+    assert len(lst) == 4 and lst[0]["id"] == ids[0] and abs(lst[0]["lat"] - 48.9) < 2e-6
+
+    # bad sentences change nothing
+    good = wpl(10.0, 10.0, "Ok").decode()
+    bad = [good.replace("*", "*0"),                              # checksum
+           good[:-5] + "\r\n",                                    # checksum cut off
+           sent("GPWPL,9100.0000,N,01000.0000,E,Hi").decode(),    # latitude 91
+           sent("GPWPL,4800.0000,N,18100.0000,E,Hi").decode(),    # longitude 181
+           sent("GPWPL,4860.0000,N,01000.0000,E,Hi").decode(),    # 60 minutes
+           sent("GPWPL,4800.0000,X,01000.0000,E,Hi").decode(),    # hemisphere
+           sent("GPWPL,4800.0000,N,01000.0000,E,").decode(),      # no name
+           sent("GPWPL,4800.0000,N,01000.0000,E,Hi,extra").decode(),
+           sent("GPWPL,4800.0000,N,01000.0000,E,%s" % ("n" * 25)).decode(),
+           sent("GPWPL,4800.000,N,01000.0000").decode()]
+    for b in bad:
+        t.write(b.encode())
+    sync()
+    assert len(listing()) == 4, "a bad sentence was stored"
+    t.write(good.encode())
+    sync()
+    assert len(listing()) == 5
+
+    # tolerant of the surroundings: other talkers, LF only, noise; text inside a NavLink frame is not a sentence
+    t.write(b"\xff\x80garbage$$$GPGGA,1,2,3*00\n" + sent("ECWPL,0100.0000,S,00200.0000,W,Other").replace(b"\r\n", b"\n"))
+    c.request(n.PING, b"$GPWPL,4800.0000,N,01000.0000,E,InFrame*00\r\n")
+    sync()
+    names = [w["name"] for w in listing()]
+    assert "Other" in names and "InFrame" not in names and len(names) == 6, names
+
+    # routes, made of waypoints the device already knows
+    paris = [(48.8584, 2.2945, "Eiffel"), (48.8606, 2.3376, "Louvre"), (48.8530, 2.3499, "Notre"), (48.8867, 2.3431, "Sacre"), (48.8738, 2.2950, "Arc")]
+    for la, lo, nm in paris:
+        t.write(wpl(la, lo, nm))
+    rte = lambda total, num, mode, name, wps: sent("GPRTE,%d,%d,%s,%s,%s" % (total, num, mode, name, ",".join(wps)))
+    t.write(rte(1, 1, "c", "Short", ["Eiffel", "Louvre"]))
+    t.write(rte(3, 1, "w", "Walk", ["Eiffel", "Louvre"]) + wpl(48.0, 2.0, "Mid") + rte(3, 2, "w", "Walk", ["Notre"]) + rte(3, 3, "w", "Walk", ["Sacre", "Sacre", "Arc"]))
+    sync()
+    rl = routes()
+    assert [r["name"] for r in rl] == ["Short", "Walk"], rl
+    assert rl[0]["npoints"] == 2 and rl[1]["npoints"] == 5, rl                # the repeated Sacre is one point
+    assert 2000 < rl[0]["length_m"] < 4000, rl[0]
+    np_, st, pl = n.decode_rt_get(c.request(n.RT_GET, n.rt_get(rl[1]["id"]))[1])
+    assert [p["label"] for p in pl] == ["Eiffel", "Louvre", "Notre", "Sacre", "Arc"], pl
+    assert abs(pl[2]["lat"] - 48.8530) < 2e-6 and abs(pl[4]["lon"] - 2.2950) < 2e-6
+    total_wp = len(listing())
+
+    # the same route again replaces it; a route that cannot be built is dropped whole
+    t.write(rte(1, 1, "c", "Short", ["Louvre", "Notre", "Arc"]))
+    t.write(rte(1, 1, "c", "Ghost", ["Eiffel", "Nowhere"]))                  # unknown name
+    t.write(rte(1, 1, "c", "One", ["Eiffel"]))                               # a route needs two points
+    t.write(rte(1, 1, "c", "Far", ["Eiffel", "Sydney"]))                     # a leg of 17,000 km
+    t.write(rte(2, 2, "c", "Late", ["Eiffel", "Louvre"]))                    # no sentence 1
+    t.write(rte(2, 1, "c", "Gap", ["Eiffel"]) + rte(2, 1, "c", "Gap2", ["Louvre"]) + rte(2, 2, "c", "Gap2", ["Arc"]))   # restarted: Gap2 is complete
+    t.write(rte(2, 1, "c", "Mixed", ["Eiffel"]) + rte(2, 2, "c", "Other name", ["Louvre"]))
+    t.write(sent("GPRTE,1,1,x,Bad,Eiffel,Louvre").replace(b"x,", b"q,"))      # mode letter
+    sync()
+    rl = routes()
+    assert sorted(r["name"] for r in rl) == ["Gap2", "Short", "Walk"], rl
+    short = [r for r in rl if r["name"] == "Short"][0]
+    assert short["npoints"] == 3, short
+    assert len(listing()) == total_wp
+
+    # the saved state survives a restart of the device
+    c.request(0x7C, b"", check=False)
+    assert sorted(r["name"] for r in routes()) == ["Gap2", "Short", "Walk"]
+    assert any(w["name"] == "Other" for w in listing())
+
+    # random coordinates, including both sides of every boundary, read back against what the formatter wrote
+    rnd = random.Random(5)
+    for _ in range(6):
+        c.request(n.WP_DEL, n.wp_del(everything=True))
+        want = {}
+        for i in range(30):
+            la, lo = rnd.uniform(-89.99, 89.99), rnd.uniform(-179.99, 179.99)
+            if i % 5 == 0:
+                la, lo = rnd.randrange(-89, 89) + rnd.choice([0, 59.99999 / 60]), rnd.choice([0, 179, -179, 100]) + rnd.choice([0, 59.99999 / 60])
+            want["P%d" % i] = (la, lo)
+            t.write(wpl(la, lo, "P%d" % i))
+        sync()
+        seen = {}
+        while len(seen) < 30:
+            page = n.decode_wp_list(c.request(n.WP_LIST, n.wp_list(len(seen), 0))[1])[1]
+            assert page
+            seen.update({w["name"]: w for w in page})
+        assert len(seen) == 30
+        for k, (la, lo) in want.items():
+            assert abs(seen[k]["lat"] - la) < 2e-6 and abs(seen[k]["lon"] - lo) < 2e-6, (k, la, lo, seen[k])
+    # capacity: waypoints stop at the limit, no crash, nothing half stored
+    for i in range(40):
+        t.write(wpl(10 + i * 0.01, 10, "F%d" % i))
+    sync()
+    assert n.decode_wp_list(c.request(n.WP_LIST, n.wp_list())[1])[0] == 32
+    c.request(n.WP_DEL, n.wp_del(everything=True))
+    c.request(n.RT_DEL, n.rt_del(everything=True))
+    # a long stream of text with a few sentences inside, in odd chunking, is handled like the same text in one piece
+    blob = b"".join(wpl(30 + i * 0.001, 5, "S%d" % i) + b"$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\r\n" for i in range(10))
+    for i in range(0, len(blob), 7):
+        t.write(blob[i:i + 7])
+    sync()
+    assert n.decode_wp_list(c.request(n.WP_LIST, n.wp_list())[1])[0] == 10
+
+
 def main():
     t = Slow(SIM)
     c = n.Client(t)
@@ -740,6 +870,7 @@ def main():
     cli.run(c, ["rm", "--all"], out)
 
     track_section(c)
+    nmea_in_section(c, t)
 
     t.close()
     print("navlink end-to-end tests passed (%d fuzz frames)" % (1500 + flipped))

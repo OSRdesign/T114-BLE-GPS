@@ -11,7 +11,7 @@ T = os.path.join(ROOT, "tools", "test")
 ext = ".exe" if os.name == "nt" else ""
 out = tempfile.mkdtemp(prefix="navtest-")
 inc = ["-I", os.path.join(ROOT, "lib", "navcore"), "-I", os.path.join(ROOT, "lib", "navlink")]
-libs = [os.path.join(ROOT, "lib", "navcore", "nav.cpp")] + [os.path.join(ROOT, "lib", "navlink", f) for f in ("navlink.cpp", "navnmea.cpp", "lnsnav.cpp", "tracklog.cpp")]
+libs = [os.path.join(ROOT, "lib", "navcore", "nav.cpp")] + [os.path.join(ROOT, "lib", "navlink", f) for f in ("navlink.cpp", "nmeain.cpp", "navnmea.cpp", "lnsnav.cpp", "tracklog.cpp")]
 
 
 def build(name):

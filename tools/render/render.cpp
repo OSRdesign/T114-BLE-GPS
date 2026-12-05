@@ -97,6 +97,7 @@ struct FakeNav : NavSource {
         return false;
     }
     bool gotoWaypoint(uint32_t id) override { wentTo = id; return true; }
+    bool takeNotice(char *, size_t, bool &) override { return false; }
     bool deleteWaypoint(uint32_t id) override
     {
         for (size_t i = 0; i < picks.size(); i++)

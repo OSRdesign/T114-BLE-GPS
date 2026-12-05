@@ -117,6 +117,41 @@ bool NavApp::gotoWaypoint(uint32_t id) { return _server->gotoWaypoint(id, millis
 
 bool NavApp::deleteWaypoint(uint32_t id) { return _server->deleteWaypoint(id); }
 
+void NavApp::setNotice(const char *text, bool good)
+{
+    strncpy(_notice, text, sizeof _notice - 1);
+    _notice[sizeof _notice - 1] = 0;
+    _noticeGood = good;
+    _noticePending = true;
+}
+
+bool NavApp::takeNotice(char *text, size_t cap, bool &good)
+{
+    if (!_noticePending) return false;
+    _noticePending = false;
+    strncpy(text, _notice, cap - 1);
+    text[cap - 1] = 0;
+    good = _noticeGood;
+    return true;
+}
+
+// A WPL or RTE sentence arrived on USB.
+void NavApp::nmeaDone(navlink::NmeaIn::Kind k)
+{
+    using namespace navlink;
+    char t[26];
+    if (k == NmeaIn::K_WPL) {
+        bool changed = false;
+        Status st = _server->importWaypoint(_nmea.name, _nmea.lat, _nmea.lon, &changed);
+        if (st == S_OK) { if (changed) { snprintf(t, sizeof t, "GOT %s", _nmea.name); setNotice(t, true); } }
+        else setNotice(st == S_FULL ? "WAYPOINTS FULL" : "WPL REFUSED", false);
+    } else if (k == NmeaIn::K_RTE) {
+        Status st = _server->importRoute(_nmea.routeName, _nmea.names, _nmea.nNames);
+        if (st == S_OK) { snprintf(t, sizeof t, "GOT ROUTE %s", _nmea.routeName); setNotice(t, true); }
+        else setNotice(st == S_NOT_FOUND ? "ROUTE: UNKNOWN WP" : st == S_FULL ? "ROUTES FULL" : "ROUTE REFUSED", false);
+    }
+}
+
 NavSource::MarkResult NavApp::markHere(char *name, size_t cap)
 {
     if (!_fixMs || millis() - _fixMs > 3000) return MARK_NO_FIX;
@@ -331,6 +366,11 @@ void NavApp::pumpChannel(uint8_t ch, Links &links, uint32_t now)
         size_t n = links.navRead(ch, buf, sizeof buf);
         if (!n) return;
         for (size_t i = 0; i < n; i++) {
+            if (ch == 0) {
+                // NMEA text is only looked at between NavLink frames (a frame starts with 0xC0)
+                if (_parser[0].idle() && buf[i] != navlink::kSof) nmeaDone(_nmea.feed(buf[i]));
+                else _nmea.reset();
+            }
             if (_parser[ch].feed(buf[i], f)) {
                 if (ch == 0) _usbActiveUntil = now + USB_IDLE_MS;
                 _server->handle(ch, f, now);

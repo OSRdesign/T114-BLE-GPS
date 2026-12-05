@@ -6,6 +6,7 @@
 #include "navlink.h"
 #include "lnsnav.h"
 #include "navnmea.h"
+#include "nmeain.h"
 #include "tracklog.h"
 #include "trackflash.h"
 
@@ -35,6 +36,7 @@ public:
     bool lastMark(PickEntry &e) override;
     bool gotoWaypoint(uint32_t id) override;
     bool deleteWaypoint(uint32_t id) override;
+    bool takeNotice(char *text, size_t cap, bool &good) override;
 
     bool arrivedRecently(uint32_t ms) const; // for the LED
     size_t waypointCount() const { return _store.count(); }
@@ -67,6 +69,11 @@ private:
     navlink::FrameParser _parser[navlink::Server::kChannels];
     Links *_links = nullptr;
     uint32_t _usbActiveUntil = 0;
+    navlink::NmeaIn _nmea; // WPL / RTE sentences on USB
+    char _notice[26] = "";
+    bool _noticeGood = false, _noticePending = false;
+    void setNotice(const char *text, bool good);
+    void nmeaDone(navlink::NmeaIn::Kind k);
     bool _bleWasReady = false;
     uint32_t _lastFixMs = 0;
     uint32_t _dirtyMs = 0;

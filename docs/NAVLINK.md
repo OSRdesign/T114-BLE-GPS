@@ -419,6 +419,26 @@ and altitude of each point; `--waypoints` adds the device's waypoints, marks inc
 - Rate: at most 1 `NAV_STATE` per second; events are queued (16) and dropped oldest first.
 - Nothing from NavLink can change firmware, pairing or settings other than the config keys above.
 
+### 6.5 NMEA input (0.10)
+
+Chart software that only speaks NMEA 0183 can send waypoints and routes to the device on the USB serial port, the same port
+as NavLink (the two are told apart by the frame marker 0xC0, so text and frames can be mixed; text inside a frame is not read).
+BLE does not take NMEA input: it needs the authenticated NavLink link.
+
+- `$..WPL,ddmm.mmmm,N,dddmm.mmmm,E,name*hh`: stores a waypoint. Any two letter talker. A name the device already has **moves** that
+  waypoint (its id, symbol and flags stay); a new name makes a waypoint with id `crc32("nmea:" + name) & 0x7FFFFFFF`.
+  Names are 1 to 24 characters. Waypoints are saved like those from NavLink (store-changed event, 2 s debounce).
+- `$..RTE,total,number,c|w,route name,wp,wp,...*hh`: a route in 1 to 99 sentences. Both `c` (complete) and `w` (working, the first
+  name is the leg start) are read as a plain ordered list. The route is built when the last sentence has arrived, from
+  waypoints **already in the store, matched by exact name** (send the WPLs first, as chart programs do). Consecutive
+  duplicate points are merged; a route needs at least two points, at most 64, and no leg over 200 km. Id
+  `crc32("nmea:rte:" + name) & 0x7FFFFFFF`, so sending it again replaces it. Corridor and loop are not part of RTE (defaults).
+- The checksum is required. Dropped silently: a bad checksum, coordinates out of range or malformed, an empty or over long name,
+  a sentence out of sequence (a new `1` restarts the collection), a route naming an unknown waypoint, bytes outside
+  0x20 to 0x7E, lines over 100 characters. NMEA has no acknowledgement, so the screen shows a short notice instead: "GOT name",
+  "GOT ROUTE name", "ROUTE: UNKNOWN WP", "WAYPOINTS FULL", "ROUTES FULL", "ROUTE REFUSED".
+- Sending a route does not start navigation; use the device menus or NavLink for that.
+
 ## 7. Standard outputs while navigating
 
 So that a client that knows nothing about NavLink still sees the guidance.
@@ -434,8 +454,8 @@ Request Number of Routes, Request Name of Route, Select Route, with Response Cod
 supported". It requires the same authenticated link as NavLink (it changes state).
 
 **NMEA text (USB, Nordic UART):** while navigating the device also emits `RMB` (cross-track, steer direction, destination,
-range, bearing), `XTE`, and `WPL` for the current target, so OpenCPN-class software and gpsd clients show it. A
-later step may also **accept** `WPL` and `RTE` on USB as a compatibility input.
+range, bearing), `XTE`, and `WPL` for the current target, so OpenCPN-class software and gpsd clients show it. Since 0.10
+the device also **accepts** `WPL` and `RTE` on USB (section 6.5).
 
 **Implemented in 0.6** (`lib/navlink/lnsnav.*`, `navnmea.*`). Details the sections above leave open:
 
@@ -502,10 +522,11 @@ with BLE and USB as interchangeable transports, and a simulator that speaks the 
 |---|---|
 | 0.4 (implemented: waypoints, go to, NAV page, events, CLI with GPX waypoints; route types answer UNKNOWN_TYPE until 0.5) | Split portable code into `lib/` (geo, nav, protocol), NavLink service on BLE and USB, waypoints, go to, NAV page, events, reference CLI with GPX import |
 | 0.5 (implemented) | Routes (upload, list, read, follow, controls), cross-track, off-route and distance alerts, a dedicated 320 KB flash store, UTF-8 names on screen. Deck Atlas integration is up to the host |
-| 0.6 (implemented, except WPL / RTE in) | LNS Navigation and Control Point, NMEA RMB / XTE / WPL out. WPL / RTE in is still open |
+| 0.6 (implemented) | LNS Navigation and Control Point, NMEA RMB / XTE / WPL out (WPL / RTE in came with 0.10) |
 | 0.7 (implemented) | "Mark here", track log in a 128 KB flash ring and export as GPX. The optional private flash store was dropped: the dedicated store of 0.5 already is that |
 | 0.8 (implemented) | Go to from the device: last mark shortcut and a waypoint picker |
 | 0.9 (implemented) | Delete a waypoint from the picker (options menu with confirmation) |
+| 0.10 (implemented) | WPL and RTE sentences accepted on USB: waypoints and routes from chart software |
 | 1.0 | ESP32 port on the same protocol and engine (see `docs/ESP32-PORT.md`) |
 
 ## 11. Decisions to confirm

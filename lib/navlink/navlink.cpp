@@ -204,6 +204,13 @@ const Waypoint *WaypointStore::find(uint32_t id) const
     return nullptr;
 }
 
+const Waypoint *WaypointStore::findByName(const char *name) const
+{
+    for (size_t i = 0; i < n_; i++)
+        if (strcmp(wp_[i].name, name) == 0) return &wp_[i];
+    return nullptr;
+}
+
 Status WaypointStore::put(const Waypoint &w)
 {
     for (size_t i = 0; i < n_; i++) {
@@ -266,6 +273,74 @@ bool Server::deleteWaypoint(uint32_t id)
     dirty_ = true;
     storeChanged();
     return true;
+}
+
+static uint32_t nmeaId(const char *prefix, const char *name)
+{
+    uint32_t c = crc32((const uint8_t *)prefix, strlen(prefix));
+    return crc32((const uint8_t *)name, strlen(name), c) & 0x7FFFFFFFu;
+}
+
+Status Server::importWaypoint(const char *name, int32_t lat, int32_t lon, bool *changed)
+{
+    if (changed) *changed = false;
+    if (!name[0] || strlen(name) > 24 || !validUtf8Text(name)) return S_BAD_PARAM;
+    Waypoint w;
+    const Waypoint *old = store_.findByName(name);
+    if (old) {
+        w = *old;
+        if (w.lat == lat && w.lon == lon) return S_OK; // nothing to save
+    } else {
+        w.id = nmeaId("nmea:", name);
+        if (store_.find(w.id)) return S_EXISTS; // a 31 bit id clash with another name
+        if (store_.count() >= NAVLINK_MAX_WP) return S_FULL;
+        strncpy(w.name, name, sizeof w.name - 1);
+        w.name[sizeof w.name - 1] = 0;
+    }
+    w.lat = lat;
+    w.lon = lon;
+    Status st = store_.put(w);
+    if (st != S_OK) return st;
+    if (changed) *changed = true;
+    localStoreChange();
+    return S_OK;
+}
+
+Status Server::importRoute(const char *routeName, const char (*names)[25], size_t n)
+{
+    if (routes_.staging()) return S_BUSY;
+    if (n < 2) return S_BAD_PARAM;
+    RouteInfo h;
+    strncpy(h.name, routeName[0] ? routeName : "NMEA route", sizeof h.name - 1);
+    h.name[sizeof h.name - 1] = 0;
+    h.id = nmeaId("nmea:rte:", h.name);
+    uint8_t recs[kMaxPointsPerImport * kPointBytes];
+    if (n > kMaxPointsPerImport) return S_FULL;
+    uint16_t count = 0;
+    int32_t pla = 0, plo = 0;
+    for (size_t i = 0; i < n; i++) {
+        const Waypoint *w = store_.findByName(names[i]);
+        if (!w) return S_NOT_FOUND;
+        if (count && w->lat == pla && w->lon == plo) continue; // the same point twice in a row
+        nav::RoutePoint p;
+        p.lat = pla = w->lat;
+        p.lon = plo = w->lon;
+        strncpy(p.label, w->name, kMaxLabel);
+        p.label[kMaxLabel] = 0;
+        packPoint(p, recs + (size_t)count * kPointBytes);
+        count++;
+    }
+    if (count < 2) return S_BAD_PARAM;
+    h.npoints = count;
+    Status st = routeFits(h);
+    if (st != S_OK) return st;
+    routes_.begin(0, h);
+    routes_.append(recs, count);
+    uint32_t len = 0;
+    st = commitStagedRoute(len);
+    if (st != S_OK) return st;
+    storeChanged();
+    return S_OK;
 }
 
 bool Server::gotoWaypoint(uint32_t id, uint32_t nowMs)
@@ -817,6 +892,20 @@ static uint32_t routeLength(const uint8_t *pts, uint16_t n, bool loop, bool &leg
     return total > 4e9 ? 0xFFFFFFFFu : (uint32_t)(total + 0.5);
 }
 
+Status Server::routeFits(const RouteInfo &h)
+{
+    if (h.npoints > caps_.maxPts) return S_FULL;
+    const RouteInfo *old = routes_.find(h.id);
+    if (!old && routes_.count() >= caps_.maxRt) return S_FULL;
+    if (caps_.storeCapacity) {
+        size_t now = stateSize(store_, routes_, eng_);
+        size_t gain = (size_t)h.npoints * kPointBytes + kRouteOverheadBytes;
+        size_t loss = old ? (size_t)old->npoints * kPointBytes + kRouteOverheadBytes : 0;
+        if (now + gain - loss > caps_.storeCapacity) return S_FULL;
+    }
+    return S_OK;
+}
+
 void Server::rtBegin(uint8_t ch, const Frame &f)
 {
     if (routes_.staging() && routes_.owner() != ch) { reply(ch, f.type, f.seq, S_BUSY); return; }
@@ -834,15 +923,8 @@ void Server::rtBegin(uint8_t ch, const Frame &f)
         reply(ch, f.type, f.seq, S_BAD_PARAM);
         return;
     }
-    if (h.npoints > caps_.maxPts) { reply(ch, f.type, f.seq, S_FULL); return; }
-    const RouteInfo *old = routes_.find(h.id);
-    if (!old && routes_.count() >= caps_.maxRt) { reply(ch, f.type, f.seq, S_FULL); return; }
-    if (caps_.storeCapacity) {
-        size_t now = stateSize(store_, routes_, eng_);
-        size_t gain = (size_t)h.npoints * kPointBytes + kRouteOverheadBytes;
-        size_t loss = old ? (size_t)old->npoints * kPointBytes + kRouteOverheadBytes : 0;
-        if (now + gain - loss > caps_.storeCapacity) { reply(ch, f.type, f.seq, S_FULL); return; }
-    }
+    Status fit = routeFits(h);
+    if (fit != S_OK) { reply(ch, f.type, f.seq, fit); return; }
     routes_.begin(ch, h);
     reply(ch, f.type, f.seq, S_OK);
 }
@@ -880,6 +962,27 @@ void Server::rtPoints(uint8_t ch, const Frame &f)
     reply(ch, f.type, f.seq, S_OK, body, 2);
 }
 
+// Finishes the staged route: length check, commit, capacity check, save. Leaves nothing staged on failure.
+Status Server::commitStagedRoute(uint32_t &len)
+{
+    bool tooLong;
+    const RouteInfo &h = routes_.stagedInfo();
+    len = routeLength(h.pts, h.npoints, (h.flags & 1) != 0, tooLong);
+    if (tooLong) { routes_.abort(); return S_BAD_PARAM; }
+    if (!routes_.commitStaged(len)) { routes_.abort(); return S_FULL; }
+    if (caps_.storeCapacity && stateSize(store_, routes_, eng_) > caps_.storeCapacity) {
+        routes_.rollbackStaged();
+        return S_FULL;
+    }
+    store_.setRev(store_.rev() + 1);
+    if (persist_ && !persist_(persistCtx_)) { // the old copy stays valid; the staged one is dropped
+        routes_.rollbackStaged();
+        store_.setRev(store_.rev() - 1);
+        return S_INTERNAL;
+    }
+    return S_OK;
+}
+
 void Server::rtEnd(uint8_t ch, const Frame &f)
 {
     if (!routes_.staging()) { reply(ch, f.type, f.seq, S_BAD_STATE); return; }
@@ -889,23 +992,9 @@ void Server::rtEnd(uint8_t ch, const Frame &f)
     if (!r.ok) { reply(ch, f.type, f.seq, S_MALFORMED); return; }
     if (routes_.nextExpected() != routes_.stagedInfo().npoints) { reply(ch, f.type, f.seq, S_BAD_STATE); return; }
     if (crc != routes_.stagedCrc()) { routes_.abort(); reply(ch, f.type, f.seq, S_CRC_MISMATCH); return; }
-    bool tooLong;
-    const RouteInfo &h = routes_.stagedInfo();
-    uint32_t len = routeLength(h.pts, h.npoints, (h.flags & 1) != 0, tooLong);
-    if (tooLong) { routes_.abort(); reply(ch, f.type, f.seq, S_BAD_PARAM); return; }
-    if (!routes_.commitStaged(len)) { routes_.abort(); reply(ch, f.type, f.seq, S_FULL); return; }
-    if (caps_.storeCapacity && stateSize(store_, routes_, eng_) > caps_.storeCapacity) {
-        routes_.rollbackStaged();
-        reply(ch, f.type, f.seq, S_FULL);
-        return;
-    }
-    store_.setRev(store_.rev() + 1);
-    if (persist_ && !persist_(persistCtx_)) { // the old copy stays valid; the staged one is dropped
-        routes_.rollbackStaged();
-        store_.setRev(store_.rev() - 1);
-        reply(ch, f.type, f.seq, S_INTERNAL);
-        return;
-    }
+    uint32_t len = 0;
+    Status st = commitStagedRoute(len);
+    if (st != S_OK) { reply(ch, f.type, f.seq, st); return; }
     uint8_t b[8];
     Writer w(b, sizeof b);
     w.u32(len);

@@ -27,7 +27,7 @@ for p in (gfx, tgp):
 
 work = tempfile.mkdtemp(prefix="t114render-")
 exe = os.path.join(work, "render.exe" if os.name == "nt" else "render")
-cmd = ["zig", "c++", "-std=c++17", "-O1", "-w", "-DARDUINO=100", '-DFW_VERSION="0.9.0"',
+cmd = ["zig", "c++", "-std=c++17", "-O1", "-w", "-DARDUINO=100", '-DFW_VERSION="0.10.0"',
        "-I", os.path.join(HERE, "shim"), "-I", os.path.join(ROOT, "src"), "-I", os.path.join(ROOT, "lib", "geo"), "-I", os.path.join(ROOT, "lib", "navcore"), "-I", gfx, "-I", tgp,
        os.path.join(HERE, "render.cpp"), os.path.join(ROOT, "src", "ui.cpp"), os.path.join(ROOT, "src", "gnss.cpp"), os.path.join(ROOT, "lib", "geo", "geo.cpp"), os.path.join(ROOT, "lib", "navcore", "nav.cpp"),
        os.path.join(gfx, "Adafruit_GFX.cpp"), os.path.join(tgp, "TinyGPS++.cpp"), "-o", exe]

@@ -12,6 +12,7 @@
 #include "nav.h"
 #include "navlink.h"
 #include "tracklog.h"
+#include "nmeain.h"
 
 static navlink::WaypointStore store;
 static navlink::RouteStore routes;
@@ -148,9 +149,22 @@ int main()
     if (const char *e = getenv("NAVLINK_SIM_TRK_PAGES")) trkPages = (uint8_t)atoi(e);
     trackLog.begin(simFlash, trkPages);
     navlink::FrameParser parser;
+    navlink::NmeaIn nmea;
     navlink::Frame f;
     int c;
     while ((c = getchar()) != EOF) {
+        // the same split as the device: NMEA text is looked at only between frames
+        if (parser.idle() && c != navlink::kSof) {
+            navlink::NmeaIn::Kind k = nmea.feed((uint8_t)c);
+            if (k == navlink::NmeaIn::K_WPL) server.importWaypoint(nmea.name, nmea.lat, nmea.lon);
+            else if (k == navlink::NmeaIn::K_RTE) server.importRoute(nmea.routeName, nmea.names, nmea.nNames);
+            if (k != navlink::NmeaIn::K_NONE) {
+                drainEvents();
+                if (server.takeDirty()) persistNow(nullptr);
+            }
+        } else {
+            nmea.reset();
+        }
         if (!parser.feed((uint8_t)c, f)) continue;
         if (f.type == 0x7E && f.len == 4) { // TEST_ADVANCE ms:u32
             navlink::Reader r(f.payload, f.len);

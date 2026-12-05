@@ -438,6 +438,11 @@ void Ui::update(Gnss &gnss, Battery &bat, Links &links, Trip &trip, NavSource &n
             if (!_bl) setBacklight(true);
         }
     }
+    {
+        char note[26];
+        bool good;
+        if (nav.takeNotice(note, sizeof note, good)) { showToast(note, good ? C_OK : C_BAD); _lastActivity = now; if (!_bl) setBacklight(true); }
+    }
     if (_mode == MODE_POS && _page != P_POS) _mode = MODE_MAIN;
     if (_mode == MODE_NAV && !nav.navState().active) _mode = MODE_MAIN; // stopped from the host while the menu was open
 

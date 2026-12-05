@@ -54,6 +54,7 @@ struct Frame {
 // Splits a byte stream into frames. Bytes outside a frame (NMEA text, noise) are ignored.
 class FrameParser {
 public:
+    bool idle() const { return state_ == IDLE; }
     bool feed(uint8_t b, Frame &out); // true when a complete, CRC-checked frame is in `out`
     uint32_t dropped = 0;             // bad CRC, bad COBS, too long
 private:
@@ -113,6 +114,7 @@ public:
     size_t count() const { return n_; }
     const Waypoint *at(size_t i) const { return i < n_ ? &wp_[i] : nullptr; }
     const Waypoint *find(uint32_t id) const;
+    const Waypoint *findByName(const char *name) const; // exact match, first one
     Status put(const Waypoint &w);   // replaces an id, or adds
     size_t del(uint32_t id);
     void clear();
@@ -137,6 +139,7 @@ Status markWaypoint(WaypointStore &s, double lat, double lon, int altM, Waypoint
 // so a route is an array that can be read in place from flash.
 constexpr size_t kPointBytes = 21;
 constexpr size_t kMaxLabel = 12;
+constexpr size_t kMaxPointsPerImport = 64; // route points taken from one NMEA RTE sequence
 
 Status readRoutePoint(Reader &r, nav::RoutePoint &p);
 void writeRoutePoint(Writer &w, const nav::RoutePoint &p);
@@ -264,6 +267,10 @@ public:
     void setTrack(TrackAccess *t) { track_ = t; if (t) caps_.features |= F_TRACKLOG; }
     bool deleteWaypoint(uint32_t id); // the device deleted one (picker): marks the state dirty and announces the change
     bool gotoWaypoint(uint32_t id, uint32_t nowMs); // start navigating to a stored waypoint (false: unknown id)
+    // NMEA WPL / RTE received on USB (see nmeain.h). Waypoints are matched by name (a known name is moved, its id kept);
+    // a route is made of waypoints already in the store, matched by name. S_NOT_FOUND: a name the store does not know.
+    Status importWaypoint(const char *name, int32_t lat, int32_t lon, bool *changed = nullptr);
+    Status importRoute(const char *routeName, const char (*names)[25], size_t n);
     void localStoreChange() { dirty_ = true; storeChanged(); } // the device itself changed the waypoints (mark here)
 
     void handle(uint8_t channel, const Frame &f, uint32_t nowMs);  // process one request, answer on `channel`
@@ -293,6 +300,8 @@ private:
     void rtGet(uint8_t ch, const Frame &f);
     void navRoute(uint8_t ch, const Frame &f, uint32_t now);
     void storeChanged();
+    Status routeFits(const RouteInfo &h);
+    Status commitStagedRoute(uint32_t &len);
     void navGoto(uint8_t ch, const Frame &f, uint32_t now);
     void navCtrl(uint8_t ch, const Frame &f, uint32_t now);
     void cfgSet(uint8_t ch, const Frame &f);

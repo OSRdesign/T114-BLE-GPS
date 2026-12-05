@@ -2,7 +2,7 @@
 #include <Arduino.h>
 
 #ifndef FW_VERSION
-#define FW_VERSION "0.9.0"
+#define FW_VERSION "0.10.0"
 #endif
 
 // ---- Names -----------------------------------------------------------------

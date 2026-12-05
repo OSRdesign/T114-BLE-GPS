@@ -138,6 +138,10 @@ and Nordic UART, and on a paired Bluetooth link the standard LNS **Navigation** 
 ETA) plus a subset of the **LN Control Point** (start, stop, pause, continue, skip, nearest, list and select routes), so
 OpenCPN-class software and LNS clients can show and steer it without knowing NavLink. See `docs/NAVLINK.md` section 7.
 
+Since 0.10 the USB port also **accepts** NMEA `WPL` (a waypoint) and `RTE` (a route of waypoints it already knows, matched by
+name) from chart software, with a short notice on the screen; see `docs/NAVLINK.md` section 6.5. Quick test from a terminal:
+`$GPWPL,4851.5040,N,00217.6700,E,Test*71` (a checksum is required).
+
 **Mark here and the track log (since 0.7).** Hold the button on the POSITION page: *MARK HERE* stores a waypoint named
 `Mark 1`, `Mark 2`, ... at the current fix (the host sees it in the waypoint list and can go to it), and *TRACK* switches
 the log. While moving with a fix the device records a point about every 10 m (sooner in turns) into a 128 KB flash ring
