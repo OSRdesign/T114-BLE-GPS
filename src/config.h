@@ -42,4 +42,4 @@
 // ---- BLE pairing ----------------------------------------------------------------
 #define BLE_PAIR_REQUEST_DELAY_MS 1000   // ask the client to pair this long after it connects
 #define BLE_PAIR_GRACE_MS         60000  // an unpaired client is disconnected after this
-#define BLE_PAIR_TOAST_MS         3000   // "paired" / "failed" message on the screen
+#define BLE_PAIR_TOAST_MS         8000   // "paired" / "failed" message on the screen

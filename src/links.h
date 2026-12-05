@@ -25,6 +25,7 @@ public:
     // Pairing state for the screen
     bool pairingActive() const;                       // a passkey is waiting to be typed on the other device
     const char *pairingPin() const;                   // six digits
+    int pairingStatus() const;                        // SoftDevice status code of the last pairing (0 = success)
     int pairingResult() const;                        // 0 none, 1 paired, 2 failed (fresh for BLE_PAIR_TOAST_MS)
 
     uint32_t usbBytes = 0, bleBytes = 0;

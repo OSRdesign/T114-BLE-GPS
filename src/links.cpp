@@ -1,7 +1,10 @@
 #include "links.h"
 #include "config.h"
 #include "settings.h"
+// The library keeps its pairing parameters private and has no setter for the key distribution.
+#define private public
 #include <bluefruit.h>
+#undef private
 #include <Adafruit_LittleFS.h>
 #include <InternalFileSystem.h>
 
@@ -28,6 +31,7 @@ static volatile uint32_t s_connMs = 0;
 static volatile bool s_pairActive = false;
 static char s_pin[7] = "";
 static volatile int s_result = 0; // 1 paired, 2 failed
+static volatile int s_status = 0;
 static volatile uint32_t s_resultMs = 0;
 static bool s_reqSent = false;
 
@@ -45,10 +49,15 @@ static void onPairComplete(uint16_t conn, uint8_t status)
 {
     s_pairActive = false;
     memset(s_pin, 0, sizeof s_pin);
-    s_result = status == BLE_GAP_SEC_STATUS_SUCCESS ? 1 : 2;
+    s_status = status;
     s_resultMs = millis();
-    if (status != BLE_GAP_SEC_STATUS_SUCCESS) {
-        BLEConnection *c = Bluefruit.Connection(conn);
+    BLEConnection *c = Bluefruit.Connection(conn);
+    if (status == BLE_GAP_SEC_STATUS_SUCCESS) {
+        s_result = 1;
+    } else if (c && c->secured()) {
+        s_result = 1; // the PIN was accepted and the link is encrypted; only saving the keys failed
+    } else {
+        s_result = 2;
         if (c) c->disconnect(); // wrong PIN or cancelled: drop the link
     }
 }
@@ -108,6 +117,10 @@ void Links::begin()
     // has a new table (both services), so it uses a new address too: base address, bit 1 flipped.
     Bluefruit.Security.setIOCaps(true, false, false);
     Bluefruit.Security.setPairPasskeyCallback(onPasskey);
+    // No identity key exchange: with it, Windows pairing encrypted the link (PIN accepted) and then
+    // failed in key distribution (status 0x88). The board has a static address, so no IRK is needed.
+    Bluefruit.Security._sec_param.kdist_own.id = 0;
+    Bluefruit.Security._sec_param.kdist_peer.id = 0;
     Bluefruit.Security.setPairCompleteCallback(onPairComplete);
     Bluefruit.Periph.setConnectCallback(onConnect);
     Bluefruit.Periph.setDisconnectCallback(onDisconnect);
@@ -193,6 +206,8 @@ bool Links::bleStreaming() const
 bool Links::pairingActive() const { return s_pairActive; }
 const char *Links::pairingPin() const { return s_pin; }
 
+int Links::pairingStatus() const { return s_status; }
+
 int Links::pairingResult() const
 {
     if (s_result && millis() - s_resultMs > BLE_PAIR_TOAST_MS) return 0;
@@ -218,7 +233,7 @@ void Links::service()
     uint32_t age = millis() - s_connMs;
     // Ask the client to pair (a bonded device encrypts with its stored key instead and
     // never sees a PIN). Then give it a minute to finish before dropping it.
-    if (!s_reqSent && age > BLE_PAIR_REQUEST_DELAY_MS) {
+    if (!s_reqSent && age > BLE_PAIR_REQUEST_DELAY_MS && !s_pairActive) {
         s_reqSent = true;
         c->requestPairing();
     }

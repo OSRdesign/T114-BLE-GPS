@@ -45,6 +45,7 @@ bool Links::bleSecured() const { return s_ble; }
 bool Links::pairingActive() const { return s_pair; }
 const char *Links::pairingPin() const { return "428913"; }
 int Links::pairingResult() const { return s_res; }
+int Links::pairingStatus() const { return 0x81; }
 void Links::clearBonds() {}
 void Links::shutdown() {}
 bool Battery::usbPower() const { return false; }

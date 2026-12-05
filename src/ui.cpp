@@ -755,7 +755,13 @@ void Ui::pairingOverlay(Links &links)
     } else if (int r = links.pairingResult()) {
         int bh = 30, y = H() - bh;
         cv->fillRect(0, y, W(), bh, r == 1 ? C_OK : C_BAD);
-        textCFit(xc, y + 10, 2, C_BG, r == 1 ? "PAIRED" : "PAIRING FAILED");
+        if (r == 1) {
+            textCFit(xc, y + 10, 2, C_BG, "PAIRED");
+        } else {
+            char m[24];
+            snprintf(m, sizeof m, "PAIR FAIL 0x%02X", links.pairingStatus() & 0xFF); // SoftDevice status
+            textCFit(xc, y + 10, 2, C_BG, m);
+        }
     }
 }
 
