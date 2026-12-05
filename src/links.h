@@ -22,6 +22,11 @@ public:
     bool bleStreaming() const;                        // a client enabled notifications and may receive them
     bool pinEnabled() const { return _pin; }
 
+    // NavLink byte streams. Channel 0 = USB serial, 1 = BLE (custom GATT service, authenticated link only).
+    size_t navRead(uint8_t channel, uint8_t *buf, size_t cap);        // bytes received and not yet read
+    bool navSend(uint8_t channel, const uint8_t *data, size_t len);   // one whole frame, or nothing
+    bool navBleReady() const;                                         // connected, paired, TX notifications enabled
+
     // Pairing state for the screen
     bool pairingActive() const;                       // a passkey is waiting to be typed on the other device
     const char *pairingPin() const;                   // six digits
@@ -34,6 +39,7 @@ private:
     void startAdvertising();
     bool dataAllowed() const;
     void beginLns();
+    void beginNav();
     bool _pin = true;
     uint32_t _lnsMs = 0;
 };

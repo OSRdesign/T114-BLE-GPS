@@ -4,15 +4,16 @@
 #include "battery.h"
 #include "links.h"
 #include "trip.h"
+#include "navsource.h"
 
 class Ui {
 public:
     void begin();
     void splash(const char *line2);
-    void update(Gnss &gnss, Battery &bat, Links &links, Trip &trip);
+    void update(Gnss &gnss, Battery &bat, Links &links, Trip &trip, NavSource &nav);
     bool screenOn() const { return _bl; }
 private:
-    enum Mode : uint8_t { MODE_MAIN, MODE_SETTINGS, MODE_EDIT };
+    enum Mode : uint8_t { MODE_MAIN, MODE_SETTINGS, MODE_EDIT, MODE_NAV };
 
     void setBacklight(bool on);
     void applyRotation();
@@ -31,6 +32,9 @@ private:
     void pageTrip(Trip &trip);
     void pageLinks(Gnss &gnss, Battery &bat, Links &links);
     void pageBle(Links &links);
+    void pageNav();
+    void screenNavMenu();
+    void drawArrow(int cx, int cy, int r, float deg, uint16_t color, bool filled);
     void pairingOverlay(Links &links);
     void pageSettingsEntry();
     void screenSettings();
@@ -39,6 +43,9 @@ private:
     uint8_t _unit = 0; // 0 km/h, 1 mph, 2 kn
     uint8_t _mode = MODE_MAIN;
     uint8_t _sel = 0;  // settings carousel screen
+    uint8_t _navSel = 0; // navigation menu entry
+    NavSource *_nav = nullptr;
+    uint32_t _navSerial = 0;
     bool _confirm = false;
     uint32_t _lowSince = 0;
     bool _bl = true;

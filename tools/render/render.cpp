@@ -13,6 +13,7 @@
 #include "links.h"
 #include "trip.h"
 #include "settings.h"
+#include "navsource.h"
 #undef private
 
 // ---- stubs for the hardware ---------------------------------------------------
@@ -49,6 +50,45 @@ int Links::pairingStatus() const { return 0x81; }
 void Links::clearBonds() {}
 void Links::shutdown() {}
 bool Battery::usbPower() const { return false; }
+
+// ---- navigation: the real engine behind the NavSource interface ----
+struct FakeNav : NavSource {
+    nav::Engine eng;
+    nav::Event last;
+    uint32_t lastMs = 0, serial = 0;
+    const nav::State &navState() const override { return eng.state(); }
+    bool recentEvent(nav::Event &e, uint32_t maxAge) const override
+    {
+        if (!serial || g_ms - lastMs > maxAge) return false;
+        e = last;
+        return true;
+    }
+    uint32_t eventSerial() const override { return serial; }
+    bool pauseNav() override { return eng.pause(); }
+    bool resumeNav() override { return eng.resume(g_ms); }
+    void stopNav() override { eng.stop(g_ms); pump(); }
+    void pump()
+    {
+        nav::Event e;
+        while (eng.popEvent(e)) { last = e; lastMs = g_ms; serial++; }
+    }
+    void post(uint8_t code, int32_t value, const char *name)
+    {
+        last = nav::Event();
+        last.code = code; last.value = value;
+        strncpy(last.name, name, 24);
+        lastMs = g_ms; serial++;
+    }
+    void fix(double lat, double lon, double speed, double course)
+    {
+        nav::Fix f;
+        f.valid = true; f.lat = lat; f.lon = lon; f.speedMs = (float)speed;
+        f.courseValid = speed > 0.1; f.courseDeg = (float)course; f.hdop = 1.1f; f.ms = g_ms;
+        eng.update(f);
+        pump();
+    }
+};
+static FakeNav fakeNav;
 
 // ---- frame capture ------------------------------------------------------------
 static std::vector<uint16_t> g_frame;
@@ -142,7 +182,7 @@ static void drive()
 }
 
 // ---- driving the UI -------------------------------------------------------------------
-static void update() { ui.update(gnss, bat, links, trip); }
+static void update() { ui.update(gnss, bat, links, trip, fakeNav); }
 
 static void press(bool lng)
 {
@@ -163,6 +203,40 @@ static void shot(const char *dir, const char *name)
     save(dir, name);
 }
 
+static void navScenes(const char *dir, const char *rn)
+{
+    char name[64];
+    double plat = 48.8571, plon = 2.2918, tlat, tlon;
+    nav::destination(plat, plon, 40, 850, tlat, tlon);
+    auto start = [&](const char *who) {
+        fakeNav.eng = nav::Engine();
+        nav::Config c = fakeNav.eng.config();
+        c.alertM[0] = 500; c.alertM[1] = 100;
+        fakeNav.eng.setConfig(c);
+        fakeNav.eng.startGoto(tlat, tlon, who, 0, g_ms);
+        fakeNav.pump();
+        update(); // the new target brings the screen to the NAV page
+    };
+    start("Cabane du Col");
+    for (int i = 0; i < 15; i++) { g_ms += 1000; fakeNav.fix(plat, plon, 3.0, 15.0); }
+    snprintf(name, sizeof name, "nav_%s_moving", rn); shot(dir, name);
+    for (int i = 0; i < 14; i++) { g_ms += 1000; fakeNav.fix(plat, plon, 0.0, 15.0); }
+    snprintf(name, sizeof name, "nav_%s_northup", rn); shot(dir, name);
+    fakeNav.post(nav::EV_DIST_ALERT, 500, "Cabane du Col");
+    snprintf(name, sizeof name, "nav_%s_alert", rn); shot(dir, name);
+    fakeNav.pauseNav();
+    snprintf(name, sizeof name, "nav_%s_paused", rn); shot(dir, name);
+    press(true); // hold: navigation menu
+    snprintf(name, sizeof name, "nav_%s_menu", rn); shot(dir, name);
+    press(false);
+    snprintf(name, sizeof name, "nav_%s_menu_stop", rn); shot(dir, name);
+    press(false); press(false);   // back to the first entry
+    press(true);                  // RESUME / PAUSE entry: resumes and leaves the menu
+    for (int i = 0; i < 6; i++) { g_ms += 1000; fakeNav.fix(tlat, tlon, 0.0, 15.0); }
+    snprintf(name, sizeof name, "nav_%s_arrived", rn); shot(dir, name);
+    fakeNav.stopNav();
+}
+
 int main(int argc, char **argv)
 {
     const char *dir = argc > 1 ? argv[1] : ".";
@@ -173,7 +247,7 @@ int main(int argc, char **argv)
     g_ms += 2000;
     g_settings.tzIdx = 15; // UTC+1
 
-    static const char *pages[] = {"position", "speed", "gnss", "time", "trip", "links", "ble", "settings"};
+    static const char *pages[] = {"position", "nav", "speed", "gnss", "time", "trip", "links", "ble", "settings"};
     const int rotations[2] = {1, 0}; // landscape, portrait
     const char *rotName[2] = {"land", "port"};
     for (int r = 0; r < 2; r++) {
@@ -181,7 +255,7 @@ int main(int argc, char **argv)
         ui = Ui();
         ui.begin();
         update();
-        for (int p = 0; p < 8; p++) {
+        for (int p = 0; p < 9; p++) {
             char name[64];
             snprintf(name, sizeof name, "%s_%02d_%s", rotName[r], p, pages[p]);
             shot(dir, name);
@@ -224,6 +298,7 @@ int main(int argc, char **argv)
             shot(dir, name);
             s_res = 0;
         }
+        navScenes(dir, rotName[r]);
     }
 
     // settings carousel (landscape and portrait), with a few non-default values
@@ -237,7 +312,7 @@ int main(int argc, char **argv)
         ui = Ui();
         ui.begin();
         update();
-        for (int i = 0; i < 7; i++) press(false); // to the Settings page
+        for (int i = 0; i < 8; i++) press(false); // to the Settings page
         press(true);                              // open the carousel
         for (int s = 0; s < 15; s++) {
             char name[64];

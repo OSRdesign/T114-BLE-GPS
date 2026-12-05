@@ -25,6 +25,33 @@ static BLECharacteristic lnPosQuality(0x2A69); // Position Quality, read + notif
 static const uint32_t LN_FEATURES = (1u << 0) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 6) | (1u << 10) | (1u << 11) |
                                     (1u << 15) | (1u << 20);
 
+// NavLink service (docs/NAVLINK.md): RX written by the host, TX notified to it. UUID base 62d85b40-fb67-4348-9685-fee25e6a00xx,
+// stored least significant byte first.
+#define NAVLINK_UUID(n) {(n), 0x00, 0x6a, 0x5e, 0xe2, 0xfe, 0x85, 0x96, 0x48, 0x43, 0x67, 0xfb, 0x40, 0x5b, 0xd8, 0x62}
+static const uint8_t NAV_UUID_SERVICE[16] = NAVLINK_UUID(0x01);
+static const uint8_t NAV_UUID_RX[16] = NAVLINK_UUID(0x02);
+static const uint8_t NAV_UUID_TX[16] = NAVLINK_UUID(0x03);
+static BLEService navSvc(NAV_UUID_SERVICE);
+static BLECharacteristic navRx(NAV_UUID_RX);
+static BLECharacteristic navTx(NAV_UUID_TX);
+
+// Bytes written by the host arrive in the BLE callback task; the main loop reads them.
+// Single producer, single consumer, so two indexes are enough.
+static uint8_t s_navFifo[1024];
+static volatile uint16_t s_navHead = 0, s_navTail = 0;
+
+static void onNavWrite(uint16_t conn, BLECharacteristic *chr, uint8_t *data, uint16_t len)
+{
+    (void)conn;
+    (void)chr;
+    for (uint16_t i = 0; i < len; i++) {
+        uint16_t next = (s_navHead + 1) % sizeof s_navFifo;
+        if (next == s_navTail) return; // full: the rest is lost, the frame fails its CRC and the host retries
+        s_navFifo[s_navHead] = data[i];
+        s_navHead = next;
+    }
+}
+
 // ---- pairing state, written from the BLE callbacks, read from the main loop ----------
 static volatile bool s_connected = false;
 static volatile uint32_t s_connMs = 0;
@@ -91,6 +118,7 @@ void Links::startAdvertising()
     Bluefruit.Advertising.addService(lns);     // 16-bit 0x1819
     Bluefruit.Advertising.addService(bleuart); // 128-bit Nordic UART
     Bluefruit.ScanResponse.addName();
+    Bluefruit.ScanResponse.addService(navSvc); // 128-bit UUID: no room left in the advertising packet
     Bluefruit.Advertising.restartOnDisconnect(true);
     Bluefruit.Advertising.setInterval(160, 800); // 100 ms fast, 500 ms slow (0.625 ms units)
     Bluefruit.Advertising.setFastTimeout(20);
@@ -140,6 +168,7 @@ void Links::begin()
 
     bleuart.begin();
     beginLns();
+    beginNav();
     startAdvertising();
 }
 
@@ -164,6 +193,62 @@ void Links::beginLns()
     lnPosQuality.begin();
     uint8_t q0[5] = {0x00, 0x00, 0, 0, 0}; // flags = 0: nothing present yet
     lnPosQuality.write(q0, 2);
+}
+
+void Links::beginNav()
+{
+    uint16_t maxMtu = Bluefruit.getMaxMtu(BLE_GAP_ROLE_PERIPH);
+    navSvc.begin();
+    // Everything here requires an encrypted link with an authenticated (passkey) pairing, enforced by the
+    // stack: a client that has not paired cannot read, write or even enable notifications.
+    navRx.setProperties(CHR_PROPS_WRITE | CHR_PROPS_WRITE_WO_RESP);
+    navRx.setPermission(SECMODE_NO_ACCESS, SECMODE_ENC_WITH_MITM);
+    navRx.setMaxLen(maxMtu);
+    navRx.setWriteCallback(onNavWrite, true);
+    navRx.begin();
+    navTx.setProperties(CHR_PROPS_NOTIFY);
+    navTx.setPermission(SECMODE_ENC_WITH_MITM, SECMODE_NO_ACCESS); // the read permission also guards the CCCD
+    navTx.setMaxLen(maxMtu);
+    navTx.begin();
+}
+
+bool Links::navBleReady() const
+{
+    if (!Bluefruit.connected()) return false;
+    BLEConnection *c = Bluefruit.Connection(Bluefruit.connHandle());
+    return c && c->secured() && navTx.notifyEnabled(Bluefruit.connHandle());
+}
+
+size_t Links::navRead(uint8_t channel, uint8_t *buf, size_t cap)
+{
+    size_t n = 0;
+    if (channel == 0) {
+        while (n < cap && Serial.available()) buf[n++] = (uint8_t)Serial.read();
+    } else {
+        while (n < cap && s_navTail != s_navHead) {
+            buf[n++] = s_navFifo[s_navTail];
+            s_navTail = (s_navTail + 1) % sizeof s_navFifo;
+        }
+    }
+    return n;
+}
+
+bool Links::navSend(uint8_t channel, const uint8_t *data, size_t len)
+{
+    if (channel == 0) {
+        if (!Serial || (size_t)Serial.availableForWrite() < len) return false;
+        Serial.write(data, len); // a whole frame, never split by NMEA lines (both are written from the main loop)
+        return true;
+    }
+    if (!navBleReady()) return false;
+    BLEConnection *c = Bluefruit.Connection(Bluefruit.connHandle());
+    uint16_t mtu = c->getMtu();
+    size_t chunk = mtu > 23 ? mtu - 3 : 20;
+    for (size_t off = 0; off < len; off += chunk) {
+        size_t n = len - off < chunk ? len - off : chunk;
+        if (!navTx.notify(Bluefruit.connHandle(), data + off, (uint16_t)n)) return false;
+    }
+    return true;
 }
 
 void Links::clearBonds()
@@ -222,8 +307,8 @@ void Links::setBattery(uint8_t pct)
 
 void Links::service()
 {
-    // The beacon is output only: whatever a host sends us is discarded.
-    while (Serial.available()) Serial.read();
+    // NMEA / UART service input is discarded (the beacon streams out); USB bytes are NavLink frames and are
+    // read by the navigation code through navRead().
     while (bleuart.available()) bleuart.read();
 
     _pin = g_settings.blePin;

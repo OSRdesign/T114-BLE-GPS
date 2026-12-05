@@ -27,9 +27,9 @@ for p in (gfx, tgp):
 
 work = tempfile.mkdtemp(prefix="t114render-")
 exe = os.path.join(work, "render.exe" if os.name == "nt" else "render")
-cmd = ["zig", "c++", "-std=c++17", "-O1", "-w", "-DARDUINO=100", '-DFW_VERSION="0.3.0"',
-       "-I", os.path.join(HERE, "shim"), "-I", os.path.join(ROOT, "src"), "-I", gfx, "-I", tgp,
-       os.path.join(HERE, "render.cpp"), os.path.join(ROOT, "src", "ui.cpp"), os.path.join(ROOT, "src", "gnss.cpp"), os.path.join(ROOT, "src", "geo.cpp"),
+cmd = ["zig", "c++", "-std=c++17", "-O1", "-w", "-DARDUINO=100", '-DFW_VERSION="0.4.0"',
+       "-I", os.path.join(HERE, "shim"), "-I", os.path.join(ROOT, "src"), "-I", os.path.join(ROOT, "lib", "geo"), "-I", os.path.join(ROOT, "lib", "navcore"), "-I", gfx, "-I", tgp,
+       os.path.join(HERE, "render.cpp"), os.path.join(ROOT, "src", "ui.cpp"), os.path.join(ROOT, "src", "gnss.cpp"), os.path.join(ROOT, "lib", "geo", "geo.cpp"), os.path.join(ROOT, "lib", "navcore", "nav.cpp"),
        os.path.join(gfx, "Adafruit_GFX.cpp"), os.path.join(tgp, "TinyGPS++.cpp"), "-o", exe]
 print(" ".join(cmd[:3]), "...")
 subprocess.check_call(cmd)
@@ -74,11 +74,11 @@ def montage(items, cols, path, title=None):
 
 
 os.makedirs(OUT, exist_ok=True)
-names = ["Position", "Speed and compass", "GNSS status", "Time and sun", "Trip computer", "Links and system", "Bluetooth", "Settings"]
+names = ["Position", "Navigate (no target)", "Speed and compass", "GNSS status", "Time and sun", "Trip computer", "Links and system", "Bluetooth", "Settings"]
 raws_l = sorted(os.path.basename(p)[:-4] for p in glob.glob(os.path.join(raw, "land_0?_*.bin")) if "lns" not in p)
 raws_p = sorted(os.path.basename(p)[:-4] for p in glob.glob(os.path.join(raw, "port_0?_*.bin")))
-montage(list(zip(raws_l, names)), 4, os.path.join(OUT, "pages-landscape.png"), "Main pages, landscape (240 x 135)")
-montage(list(zip(raws_p, names)), 4, os.path.join(OUT, "pages-portrait.png"), "Main pages, portrait (135 x 240)")
+montage(list(zip(raws_l, names)), 5, os.path.join(OUT, "pages-landscape.png"), "Main pages, landscape (240 x 135)")
+montage(list(zip(raws_p, names)), 5, os.path.join(OUT, "pages-portrait.png"), "Main pages, portrait (135 x 240)")
 
 coords = ["Decimal degrees (DD)", "Degrees, decimal minutes (DDM)", "Degrees, minutes, seconds (DMS)", "UTM", "MGRS", "Maidenhead"]
 montage([("coord_%d" % i, c) for i, c in enumerate(coords)], 3, os.path.join(OUT, "coordinates.png"), "Position page, coordinate formats")
@@ -95,3 +95,10 @@ sets_p = [("set_port_0_edit", "Orientation (editing)"), ("set_port_5", "Coordina
 montage(sets_p, 5, os.path.join(OUT, "settings-portrait.png"), "Settings carousel, portrait")
 montage([("pair_land_pin", "Pairing request: PIN shown"), ("pair_land_ok", "Paired"), ("pair_land_fail", "Wrong PIN"), ("pair_port_pin", "Portrait")],
         4, os.path.join(OUT, "pairing.png"), "Bluetooth pairing")
+navl = [("nav_land_moving", "Moving: arrow up = direction of travel"), ("nav_land_northup", "Standing still: north up, outline"),
+        ("nav_land_alert", "Distance alert banner"), ("nav_land_paused", "Paused"), ("nav_land_menu", "Hold: navigation menu"),
+        ("nav_land_menu_stop", "Menu: stop"), ("nav_land_arrived", "Arrived")]
+montage(navl, 4, os.path.join(OUT, "navigation-landscape.png"), "NAV page, landscape (target sent from the app)")
+navp = [("nav_port_moving", "Moving"), ("nav_port_northup", "Standing still"), ("nav_port_alert", "Distance alert"), ("nav_port_paused", "Paused"),
+        ("nav_port_menu", "Menu"), ("nav_port_arrived", "Arrived")]
+montage(navp, 6, os.path.join(OUT, "navigation-portrait.png"), "NAV page, portrait")

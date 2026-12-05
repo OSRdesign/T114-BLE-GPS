@@ -28,7 +28,7 @@ static void applyPalette(bool night)
     }
 }
 
-enum { P_POS, P_SPEED, P_GNSS, P_TIME, P_TRIP, P_LINKS, P_BLE, P_SET, PAGES };
+enum { P_POS, P_NAV, P_SPEED, P_GNSS, P_TIME, P_TRIP, P_LINKS, P_BLE, P_SET, PAGES };
 enum { S_ORIENT, S_BRIGHT, S_NIGHT, S_TIMEOUT, S_LED, S_COORD, S_TZ, S_SPEED, S_RATE, S_GPSRESET, S_LOWBAT, S_BLEPIN, S_FORGET, S_POWER, S_BACK, SET_ITEMS };
 static bool isConfirmItem(uint8_t s) { return s == S_GPSRESET || s == S_FORGET || s == S_POWER; }
 
@@ -195,6 +195,7 @@ void Ui::onShort()
     switch (_mode) {
     case MODE_MAIN: _page = (_page + 1) % PAGES; break;
     case MODE_SETTINGS: _sel = (_sel + 1) % SET_ITEMS; break;
+    case MODE_NAV: _navSel = (_navSel + 1) % 3; break;
     default: editNext(); break;
     }
 }
@@ -225,6 +226,9 @@ void Ui::onLong(Gnss &gnss, Battery &bat, Links &links, Trip &trip)
         if (_page == P_SET) {
             _mode = MODE_SETTINGS;
             _sel = 0;
+        } else if (_page == P_NAV && _nav && _nav->navState().active) {
+            _mode = MODE_NAV;
+            _navSel = 0;
         } else if (_page == P_SPEED) {
             _unit = (_unit + 1) % 3;
         } else if (_page == P_TRIP) {
@@ -232,6 +236,13 @@ void Ui::onLong(Gnss &gnss, Battery &bat, Links &links, Trip &trip)
         } else {
             setBacklight(false);
         }
+        break;
+    case MODE_NAV:
+        if (_nav) {
+            if (_navSel == 0) { if (!_nav->navState().paused) _nav->pauseNav(); else _nav->resumeNav(); }
+            if (_navSel == 1) _nav->stopNav();
+        }
+        _mode = MODE_MAIN;
         break;
     case MODE_SETTINGS:
         if (_sel == S_BACK) {
@@ -283,10 +294,25 @@ void Ui::powerOff(Gnss &gnss, Links &links)
     NVIC_SystemReset(); // not reached
 }
 
-void Ui::update(Gnss &gnss, Battery &bat, Links &links, Trip &trip)
+void Ui::update(Gnss &gnss, Battery &bat, Links &links, Trip &trip, NavSource &nav)
 {
+    _nav = &nav;
     handleButton(gnss, bat, links, trip);
     uint32_t now = millis();
+
+    // navigation events: jump to the NAV page when guidance starts, wake the screen for news
+    uint32_t es = nav.eventSerial();
+    if (es != _navSerial) {
+        _navSerial = es;
+        nav::Event ev;
+        if (nav.recentEvent(ev, 1000) && (ev.code == nav::EV_NAV_STARTED || ev.code == nav::EV_WP_REACHED || ev.code == nav::EV_DIST_ALERT ||
+                                          ev.code == nav::EV_ROUTE_COMPLETE || ev.code == nav::EV_OFF_ROUTE)) {
+            if (ev.code == nav::EV_NAV_STARTED && _mode == MODE_MAIN) _page = P_NAV;
+            _lastActivity = now;
+            if (!_bl) setBacklight(true);
+        }
+    }
+    if (_mode == MODE_NAV && !nav.navState().active) _mode = MODE_MAIN; // stopped from the host while the menu was open
 
     // Empty battery: warn, then power off after a minute (unless USB powers the board).
     bool empty = g_settings.lowBatOff && bat.percent() <= 2 && !bat.usbPower() && bat.volts() > 2.5f;
@@ -311,11 +337,14 @@ void Ui::draw(Gnss &gnss, Battery &bat, Links &links, Trip &trip)
     if (!cv || !cv->getBuffer()) return;
     applyPalette(g_settings.night);
     cv->fillScreen(C_BG);
-    if (_mode != MODE_MAIN) {
+    if (_mode == MODE_NAV) {
+        screenNavMenu();
+    } else if (_mode != MODE_MAIN) {
         screenSettings();
     } else {
         switch (_page) {
         case P_POS: pagePosition(gnss); break;
+        case P_NAV: pageNav(); break;
         case P_SPEED: pageSpeed(gnss); break;
         case P_GNSS: pageGnss(gnss); break;
         case P_TIME: pageTime(gnss); break;
@@ -338,11 +367,22 @@ void Ui::banner(Gnss &gnss, Battery &bat)
     uint16_t limit = kSpeedLimitKmh[g_settings.speedIdx % kSpeedLimitCount];
     char b[40];
     uint16_t bg = 0;
+    bool steady = false;
+    nav::Event ev;
     if (limit && gnss.fix() && g.speed.isValid() && g.speed.kmph() > limit) {
         static const char *un[] = {"km/h", "mph", "kn"};
         static const double div[] = {1.0, 1.609344, 1.852};
         snprintf(b, sizeof b, "SPEED %d  LIMIT %d %s", (int)(g.speed.kmph() / div[_unit] + 0.5), (int)(limit / div[_unit] + 0.5), un[_unit]);
         bg = C_BAD;
+    } else if (_nav && _nav->recentEvent(ev, 6000) && (ev.code == nav::EV_WP_REACHED || ev.code == nav::EV_DIST_ALERT)) {
+        if (ev.code == nav::EV_WP_REACHED) { snprintf(b, sizeof b, "REACHED %s", ev.name); bg = C_OK; }
+        else {
+            bool imp = _unit == 1;
+            if (imp) snprintf(b, sizeof b, "%s in %d ft", ev.name, (int)(ev.value * 3.28084 + 0.5));
+            else snprintf(b, sizeof b, "%s in %d m", ev.name, (int)ev.value);
+            bg = C_WARN;
+        }
+        steady = true;
     } else if (g_settings.lowBatOff && _lowSince) {
         strcpy(b, "BATTERY EMPTY: POWER OFF");
         bg = C_BAD;
@@ -350,7 +390,7 @@ void Ui::banner(Gnss &gnss, Battery &bat)
         snprintf(b, sizeof b, "LOW BATTERY %u%%", bat.percent());
         bg = C_WARN;
     }
-    if (!bg || (millis() / 500) % 2) return; // flashing: lit for half a second, dark for half
+    if (!bg || (!steady && (millis() / 500) % 2)) return; // flashing: lit for half a second, dark for half
     int h = 14, y = H() - h;
     cv->fillRect(0, y, W(), h, bg);
     textCFit(W() / 2, y + 3, 1, g_settings.night ? C_BG : RGB(255, 255, 255), b);
@@ -373,11 +413,11 @@ void Ui::statusBar(Gnss &gnss, Battery &bat, Links &links)
     text(3, 4, 1, col, b);
 
     // page dots (the settings screens keep the Settings dot lit)
-    uint8_t cur = _mode == MODE_MAIN ? _page : P_SET;
-    int dx = pt ? W() - 3 - (PAGES * 8) + 4 : 74;
+    uint8_t cur = _mode == MODE_MAIN ? _page : _mode == MODE_NAV ? P_NAV : P_SET;
+    int dx = pt ? W() - 3 - (PAGES * 8) + 4 : 70;
     int dy = pt ? 21 : 7;
     for (uint8_t i = 0; i < PAGES; i++)
-        cv->fillCircle(dx + i * (pt ? 8 : 7), dy, i == cur ? 3 : 2, i == cur ? C_FG : C_DIM);
+        cv->fillCircle(dx + i * (pt ? 8 : 6), dy, i == cur ? 3 : 2, i == cur ? C_FG : C_DIM);
 
     // links
     int x = pt ? 3 : 134;
@@ -763,6 +803,143 @@ void Ui::pairingOverlay(Links &links)
             textCFit(xc, y + 10, 2, C_BG, m);
         }
     }
+}
+
+// Arrow pointing `deg` clockwise from straight up, inside a circle of radius r.
+void Ui::drawArrow(int cx, int cy, int r, float deg, uint16_t color, bool filled)
+{
+    const float k = 3.14159265f / 180.0f;
+    auto pt = [&](float a, float rad, int16_t &x, int16_t &y) {
+        x = (int16_t)(cx + rad * sinf((deg + a) * k) + (rad * sinf((deg + a) * k) < 0 ? -0.5f : 0.5f));
+        y = (int16_t)(cy - rad * cosf((deg + a) * k) + (-rad * cosf((deg + a) * k) < 0 ? -0.5f : 0.5f));
+    };
+    int16_t tx, ty, lx, ly, rx, ry, nx, ny;
+    pt(0, (float)r, tx, ty);
+    pt(-140, r * 0.85f, lx, ly);
+    pt(140, r * 0.85f, rx, ry);
+    pt(180, r * 0.35f, nx, ny);
+    if (filled) {
+        cv->fillTriangle(tx, ty, lx, ly, nx, ny, color);
+        cv->fillTriangle(tx, ty, rx, ry, nx, ny, color);
+    } else {
+        cv->drawTriangle(tx, ty, lx, ly, nx, ny, color);
+        cv->drawTriangle(tx, ty, rx, ry, nx, ny, color);
+    }
+}
+
+static void fmtDistance(char *out, size_t n, uint32_t dm, bool imperial)
+{
+    double m = dm / 10.0;
+    if (imperial) {
+        double ft = m * 3.28084;
+        if (ft < 1000) snprintf(out, n, "%d ft", (int)(ft + 0.5));
+        else if (ft < 52800 * 10) snprintf(out, n, "%.2f mi", ft / 5280.0);
+        else snprintf(out, n, "%d mi", (int)(ft / 5280.0 + 0.5));
+    } else if (m < 1000) {
+        snprintf(out, n, "%d m", (int)(m + 0.5));
+    } else if (m < 10000) {
+        snprintf(out, n, "%.2f km", m / 1000.0);
+    } else if (m < 100000) {
+        snprintf(out, n, "%.1f km", m / 1000.0);
+    } else {
+        snprintf(out, n, "%d km", (int)(m / 1000.0 + 0.5));
+    }
+}
+
+static void fmtEta(char *out, size_t n, uint32_t s)
+{
+    if (s == nav::kEtaUnknown) snprintf(out, n, "ETA --");
+    else if (s < 90) snprintf(out, n, "ETA %us", (unsigned)s);
+    else if (s < 3600) snprintf(out, n, "ETA %u min", (unsigned)((s + 30) / 60));
+    else snprintf(out, n, "ETA %uh%02u", (unsigned)(s / 3600), (unsigned)(s / 60 % 60));
+}
+
+// Guidance to the current target: an arrow (up = direction of travel while moving, north up otherwise),
+// the distance, bearing, ETA.
+void Ui::pageNav()
+{
+    const nav::State &s = _nav->navState();
+    bool pt = portrait();
+    int top = pt ? 28 : 15;
+    int xc = W() / 2;
+    if (!s.active) {
+        int cy = top + (H() - top) / 2;
+        textCFit(xc, cy - 26, 2, C_ACC, "NAVIGATE");
+        textCFit(xc, cy, 1, C_FG, "no target");
+        textCFit(xc, cy + 16, 1, C_DIM, "send a waypoint from");
+        textCFit(xc, cy + 28, 1, C_DIM, "the app (NavLink)");
+        return;
+    }
+    bool imperial = _unit == 1;
+    bool live = s.haveFix && s.gpsOk && !s.paused;
+    uint16_t col = s.arrived ? C_OK : live ? C_ACC : C_DIM;
+    char b[40];
+
+    int R = pt ? 44 : 40;
+    int cx = pt ? xc : 56;
+    int cy = pt ? top + 28 + R + 6 : top + (H() - top) / 2 - 2;
+    cv->drawCircle(cx, cy, R + 5, C_DIM);
+    nav::Event bev;
+    bool bannerUp = _nav->recentEvent(bev, 6000) && (bev.code == nav::EV_WP_REACHED || bev.code == nav::EV_DIST_ALERT);
+    if (s.arrived) {
+        cv->fillCircle(cx, cy, R * 3 / 4, C_OK); // a check mark: the bottom banner may be covering the status text
+        for (int o = -1; o <= 1; o++) {
+            cv->drawLine(cx - R * 35 / 100, cy + o, cx - R * 10 / 100, cy + R * 28 / 100 + o, C_BG);
+            cv->drawLine(cx - R * 10 / 100, cy + R * 28 / 100 + o, cx + R * 40 / 100, cy - R * 30 / 100 + o, C_BG);
+        }
+    } else if (s.haveFix) {
+        if (s.headingFresh) {
+            drawArrow(cx, cy, R, s.bearingDeg - s.headingDeg, col, true);
+            cv->fillTriangle(cx, cy - R - 9, cx - 3, cy - R - 4, cx + 3, cy - R - 4, C_DIM); // "straight ahead" mark
+        } else {
+            drawArrow(cx, cy, R, s.bearingDeg, col, false); // north up: needs movement for a heading
+            textC(cx, cy - R - 14, 1, C_DIM, "N");
+        }
+    } else {
+        textC(cx, cy - 4, 1, C_DIM, "no fix");
+    }
+
+    // text block
+    int x0 = pt ? 4 : 116;
+    int y = pt ? top + 4 : top + 4;
+    textFit(x0, y, 2, C_FG, s.name);
+    int dy = pt ? cy + R + 14 : top + 26;
+    if (s.haveFix) {
+        fmtDistance(b, sizeof b, s.distanceDm, imperial);
+        textFit(x0, dy, 3, col, b);
+    } else {
+        text(x0, dy + 4, 1, C_DIM, "waiting for GPS");
+    }
+    int ly = dy + (pt ? 30 : 30);
+    if (s.haveFix && !s.arrived) {
+        snprintf(b, sizeof b, "BRG %03d^", (int)(s.bearingDeg + 0.5f) % 360);
+        textG(x0, ly, 1, C_FG, b);
+        if (s.headingFresh) {
+            snprintf(b, sizeof b, "HDG %03d^", (int)(s.headingDeg + 0.5f) % 360);
+            textG(x0 + (pt ? 66 : 0), ly + (pt ? 0 : 12), 1, C_DIM, b);
+        }
+        fmtEta(b, sizeof b, s.etaS);
+        text(x0, ly + (pt ? 14 : 24), 1, C_DIM, b);
+    }
+    const char *st = s.arrived ? "ARRIVED" : s.paused ? "PAUSED" : !s.gpsOk ? "GPS LOST" : nullptr;
+    if (!bannerUp) { // the banner takes the bottom lines for a few seconds
+        if (st) textCFit(pt ? xc : (x0 + W()) / 2, H() - 24, 2, s.arrived ? C_OK : s.paused ? C_WARN : C_BAD, st);
+        textC(pt ? xc : (x0 + W()) / 2, H() - 10, 1, C_DIM, "hold: menu");
+    }
+}
+
+void Ui::screenNavMenu()
+{
+    const nav::State &s = _nav->navState();
+    int top = portrait() ? 30 : 17;
+    int xc = W() / 2;
+    textC(xc, top + 4, 1, C_DIM, "NAVIGATION");
+    textCFit(xc, top + (portrait() ? 22 : 18), 1, C_FG, s.name);
+    static const char *names[3] = {"PAUSE", "STOP", "BACK"};
+    const char *item = _navSel == 0 && s.paused ? "RESUME" : names[_navSel];
+    textGC(xc, top + (H() - top) / 2 - 4, 3, _navSel == 1 ? C_BAD : C_ACC, item);
+    textCFit(xc, H() - 22, 1, C_DIM, "press: next");
+    textCFit(xc, H() - 11, 1, C_DIM, "hold: do it");
 }
 
 void Ui::pageSettingsEntry()

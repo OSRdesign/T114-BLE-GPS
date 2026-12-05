@@ -8,8 +8,8 @@ import math, os, random, subprocess, sys, tempfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 exe = os.path.join(tempfile.mkdtemp(prefix="t114test-"), "geo_test.exe" if os.name == "nt" else "geo_test")
-subprocess.check_call(["zig", "c++", "-std=c++17", "-O1", "-w", "-I", os.path.join(ROOT, "src"),
-                       os.path.join(ROOT, "tools", "test", "geo_test.cpp"), os.path.join(ROOT, "src", "geo.cpp"), "-o", exe])
+subprocess.check_call(["zig", "c++", "-std=c++17", "-O1", "-w", "-I", os.path.join(ROOT, "lib", "geo"),
+                       os.path.join(ROOT, "tools", "test", "geo_test.cpp"), os.path.join(ROOT, "lib", "geo", "geo.cpp"), "-o", exe])
 rc = subprocess.call([exe])
 
 

@@ -85,8 +85,9 @@ largest MTU their stack allows; the device never requests anything.
 **Security.** NavLink changes what the device shows and guides to, so it is *not* protected by the
 application level gate used for NMEA and LNS. The three attributes (and the TX CCCD) require an
 **encrypted, authenticated (passkey) link**, enforced by the BLE stack. A client that has not paired
-cannot read, write or subscribe. Consequence: with the "BLE PIN" setting off, NavLink is only reachable
-over USB. A custom service allows this; the library's stock UART service does not.
+cannot read, write or subscribe. This holds **even with the "BLE PIN" setting off**: that setting only stops the
+board from asking the host to pair on connect (NMEA and LNS then stream without a PIN), a host that wants NavLink
+still has to pair first. USB is not affected. A custom service allows this; the library's stock UART service does not.
 
 One client at a time on BLE (as today). A host that wants to share the board between programs should own
 the connection and re-export it (section 8.3).
@@ -323,7 +324,7 @@ and driving. Legs longer than 200 km are rejected at upload.
   LNS rule), else the last valid heading marked stale after 10 s. The T114 has no compass, so standing still gives
   a bearing but no arrow direction. A board with a magnetometer sets feature bit 5 and reports compass heading.
 - **Arrival:** the effective radius is `max(point radius or default, 5 m x HDOP)`. Reached when the distance is
-  below it for 2 consecutive fixes.
+  below it for 2 seconds (time based, so the result does not depend on the GPS rate).
 - **Advance to the next leg** when either the target is reached, or the position is **abeam** (along-track
   at least the leg length) while the cross-track error is within the corridor, unless the point has the *must reach* flag.
   Debounced over 2 fixes. This keeps a route moving when the point is cut inside the radius' blind spot.
@@ -456,7 +457,7 @@ with BLE and USB as interchangeable transports, and a simulator that speaks the 
 
 | Version | Content |
 |---|---|
-| 0.4 | Split portable code into `lib/` (geo, nav, protocol), NavLink service on BLE and USB, waypoints, go to, NAV page, events, reference CLI with GPX import |
+| 0.4 (implemented: waypoints, go to, NAV page, events, CLI with GPX waypoints; route types answer UNKNOWN_TYPE until 0.5) | Split portable code into `lib/` (geo, nav, protocol), NavLink service on BLE and USB, waypoints, go to, NAV page, events, reference CLI with GPX import |
 | 0.5 | Routes (upload, list, follow), cross-track, off-route and distance alerts, persistence, Deck Atlas integration |
 | 0.6 | LNS Navigation and Control Point, NMEA RMB / XTE / WPL out, WPL / RTE in |
 | 0.7 | "Mark here", track log in flash and export as GPX, optional private flash store on the T114 |
@@ -464,7 +465,7 @@ with BLE and USB as interchangeable transports, and a simulator that speaks the 
 
 ## 11. Decisions to confirm
 
-1. NavLink as a custom service with passkey-protected attributes (section 4.1), accepting that with BLE PIN off it is USB only.
+1. NavLink as a custom service with passkey-protected attributes (section 4.1), authenticated pairing always required over BLE (decided and implemented in 0.4).
 2. Binary frames with COBS and CRC, not proprietary NMEA sentences (the NMEA compatibility layer comes later, section 7).
 3. GPX handled entirely on the host; the device only has compact records and conservative limits it reports itself.
 4. One request in flight, one BLE client; the deck runs a small daemon that owns the connection.

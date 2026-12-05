@@ -29,9 +29,10 @@ Settings carousel (hold to edit, press to change, hold to save):
 
 Regenerate with `python tools/render/build.py` (needs `zig`, Pillow, and one `pio run` first).
 Unit tests for the coordinate, time and sun code: `python tools/test/run_tests.py`.
+Navigation engine, NavLink protocol and CLI (host build of the real firmware code plus a simulator): `python tools/test/run_nav_tests.py`; codec only: `python tools/test/navlink_test.py`.
 
 ## Button (the only user button)
-Main carousel (8 pages: position, speed, GNSS, time and sun, trip, links, Bluetooth, settings):
+Main carousel (9 pages: position, navigate, speed, GNSS, time and sun, trip, links, Bluetooth, settings):
 
 | Action | Result |
 |---|---|
@@ -39,6 +40,7 @@ Main carousel (8 pages: position, speed, GNSS, time and sun, trip, links, Blueto
 | hold, speed page | cycle km/h, mph, kn (also changes altitude, trip and speed alarm units) |
 | hold, trip page | reset the trip |
 | hold, settings page | open the settings carousel |
+| hold, navigate page with a target | navigation menu: pause / resume, stop, back |
 | hold, other pages | screen off |
 
 Settings carousel (one screen per setting): **short** = next screen, **hold** = edit it.
@@ -119,9 +121,20 @@ Not in LNS: per-satellite data, VDOP, fix mode details. Use the Nordic UART serv
 addresses, one per mode; clients cache the GATT table per address, so a device that was paired or
 cached with an older version simply shows up as a new one.
 
-## Navigation framework (design)
-Sending waypoints and routes to the board, and following them (bearing, distance, cross-track, alerts), is
-designed but not implemented yet:
+## Navigation (NavLink, since 0.4)
+A host (Deck Atlas, a phone app, or the CLI) sends waypoints and a "go to" over USB or Bluetooth; the NAVIGATE page
+shows an arrow (direction of travel up while moving, north up when standing), distance, bearing and ETA, with
+distance alerts and an arrival banner. Routes follow in 0.5.
+
+![Navigation, landscape](docs/renders/navigation-landscape.png)
+
+```
+python tools/navlink/navlink_cli.py --usb COM13 put-gpx tools/navlink/examples/paris.gpx
+python tools/navlink/navlink_cli.py --usb COM13 goto-id <id>      # or: goto 48.8584 2.2945 "Tour Eiffel"
+python tools/navlink/navlink_cli.py --ble state                   # pair the board in the OS first
+```
+
+Over Bluetooth NavLink always needs the paired (PIN) link. Design and protocol:
 
 - [`docs/NAVLINK.md`](docs/NAVLINK.md): study of the options (LNS Navigation, NMEA WPL/RTE, GPX), the NavLink
   protocol (BLE service and USB, frames, records, route upload), the navigation engine, storage limits, GPX

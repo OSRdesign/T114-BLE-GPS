@@ -8,6 +8,7 @@ import struct, zlib
 
 PROTO_VERSION = 1
 SOF = 0xC0
+MAX_PAYLOAD = 236          # bytes between seq and crc in one frame (max_frame 240 minus type, seq, crc16)
 
 # ---- message types (host -> device; the response is type | 0x80) ----
 HELLO, PING, STREAM_SET = 0x01, 0x02, 0x03
@@ -18,6 +19,7 @@ CFG_SET, CFG_GET = 0x50, 0x51
 # device -> host, unsolicited (no response)
 NAV_STATE, EVENT = 0x40, 0x41
 
+S_OK, S_UNKNOWN_TYPE, S_MALFORMED, S_BAD_PARAM, S_NOT_FOUND, S_EXISTS, S_FULL, S_BUSY, S_NOT_PERMITTED, S_BAD_STATE, S_CRC_MISMATCH, S_INTERNAL = range(12)
 STATUS = {0: "OK", 1: "UNKNOWN_TYPE", 2: "MALFORMED", 3: "BAD_PARAM", 4: "NOT_FOUND", 5: "EXISTS", 6: "FULL",
           7: "BUSY", 8: "NOT_PERMITTED", 9: "BAD_STATE", 10: "CRC_MISMATCH", 11: "INTERNAL"}
 
@@ -207,3 +209,143 @@ def encode_nav_state(**k) -> bytes:  # for tests and simulators
     return struct.pack("<BBIHHiiHHIiIIH", flags, mode, k.get("route_id", 0), k.get("leg", 0), k.get("legs", 0), deg(lat), deg(lon),
                        int(round(k.get("bearing", 0) * 100)), heading, int(round(k.get("distance_m", 0) * 10)), int(round(k.get("xte_m", 0) * 100)),
                        k.get("remaining_m", 0), eta, int(round(k.get("speed_ms", 0) * 100)))
+
+
+# ---- response decoders (body = payload after the status byte) ----
+class Reader:
+    def __init__(self, b):
+        self.b, self.i = b, 0
+
+    def take(self, fmt):
+        v = struct.unpack_from("<" + fmt, self.b, self.i)
+        self.i += struct.calcsize("<" + fmt)
+        return v[0] if len(v) == 1 else v
+
+    def str(self):
+        n = self.take("B")
+        v = self.b[self.i:self.i + n].decode("utf-8")
+        self.i += n
+        return v
+
+    def left(self):
+        return len(self.b) - self.i
+
+
+def decode_hello(b: bytes) -> dict:
+    r = Reader(b)
+    d = dict(ver=r.take("B"), max_frame=r.take("H"), features=r.take("I"), max_wp=r.take("H"), max_rt=r.take("H"), max_pts=r.take("H"),
+             wp_count=r.take("H"), rt_count=r.take("H"), store_rev=r.take("I"), free_bytes=r.take("I"))
+    d["device_id"] = b[r.i:r.i + 8].hex()
+    r.i += 8
+    d["model"], d["fw"] = r.str(), r.str()
+    return d
+
+
+def decode_waypoint(r: Reader) -> dict:
+    wid, lat, lon, alt, radius, symbol, flags = r.take("IiihHBB")
+    return dict(id=wid, lat=lat / 1e7, lon=lon / 1e7, alt=None if alt == ALT_UNKNOWN else alt, radius=radius, symbol=symbol, flags=flags, name=r.str())
+
+
+def decode_wp_list(b: bytes):
+    r = Reader(b)
+    total, count = r.take("H"), r.take("B")
+    return total, [decode_waypoint(r) for _ in range(count)]
+
+
+def decode_cfg(b: bytes) -> dict:
+    r = Reader(b)
+    return {r.take("H"): r.take("i") for _ in range(r.take("B"))}
+
+
+EVENT_NAMES = {1: "waypoint reached", 2: "route complete", 3: "off route", 4: "back on route", 5: "distance alert", 6: "navigation started",
+               7: "navigation stopped", 8: "GPS lost", 9: "GPS recovered", 10: "store changed"}
+
+
+def decode_event(p: bytes) -> dict:
+    r = Reader(p)
+    code, leg, value = r.take("B"), r.take("H"), r.take("i")
+    return dict(code=code, text=EVENT_NAMES.get(code, "?"), leg=leg, value=value, name=r.str())
+
+
+CFG_KEYS = {"radius": 1, "corridor": 2, "alert1": 3, "alert2": 4, "alert3": 5, "advance": 6, "minheading": 7}
+
+
+def cfg_set(pairs: dict) -> bytes:
+    return bytes([len(pairs)]) + b"".join(struct.pack("<Hi", k, v) for k, v in pairs.items())
+
+
+def cfg_get(keys=()) -> bytes:
+    return bytes([len(keys)]) + b"".join(struct.pack("<H", k) for k in keys)
+
+
+def wp_del(ids=(), everything=False) -> bytes:
+    return bytes([1 if everything else 0, len(ids)]) + b"".join(struct.pack("<I", i) for i in ids)
+
+
+def wp_list(start=0, count=0) -> bytes:
+    return struct.pack("<HB", start, count)
+
+
+def stream_set(mask: int) -> bytes:
+    return bytes([mask])
+
+
+class Timeout(Exception):
+    pass
+
+
+class NavLinkError(Exception):
+    def __init__(self, status, request):
+        super().__init__("%s (%d) for request 0x%02X" % (STATUS.get(status, "?"), status, request))
+        self.status, self.request = status, request
+
+
+class Client:
+    """Request / response on top of any transport with write(bytes) and read(timeout) -> bytes (b"" on timeout).
+    Unsolicited NAV_STATE and EVENT frames are collected in .states and .events; NMEA lines in .nmea."""
+
+    def __init__(self, transport, timeout=2.0, retries=3):
+        self.t, self.timeout, self.retries = transport, timeout, retries
+        self.parser, self.seq = StreamParser(), 0
+        self.states, self.events, self.nmea, self.other = [], [], [], []
+
+    def _absorb(self, data):
+        got = []
+        for e in self.parser.feed(data):
+            if e[0] == "nmea":
+                self.nmea.append(e[1])
+            elif e[0] == "frame":
+                _, t, seq, payload = e
+                if t == NAV_STATE:
+                    self.states.append(decode_nav_state(payload))
+                elif t == EVENT:
+                    self.events.append(decode_event(payload))
+                else:
+                    got.append((t, seq, payload))
+        return got
+
+    def pump(self, seconds=0.0):
+        """Read for a while and absorb whatever arrives (notifications)."""
+        import time
+        end = time.time() + seconds
+        while True:
+            self._absorb(self.t.read(max(0.0, min(0.05, end - time.time()))))
+            if time.time() >= end:
+                return
+
+    def request(self, mtype, payload=b"", check=True):
+        import time
+        self.seq = (self.seq + 1) & 0xFF
+        seq = self.seq
+        for _ in range(self.retries):
+            self.t.write(frame(mtype, seq, payload))
+            end = time.time() + self.timeout
+            while time.time() < end:
+                for t, s, p in self._absorb(self.t.read(0.05)):
+                    if t == (mtype | 0x80) and s == seq:
+                        if check and p[0] != 0:
+                            raise NavLinkError(p[0], mtype)
+                        return p[0], p[1:]
+                    self.other.append((t, s, p))
+        raise Timeout("no response to 0x%02X" % mtype)
+

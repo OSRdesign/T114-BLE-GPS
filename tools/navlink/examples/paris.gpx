@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="navlink example" xmlns="http://www.topografix.com/GPX/1/1">
+  <wpt lat="48.858400" lon="2.294500"><ele>35</ele><name>Tour Eiffel</name><sym>Landmark</sym></wpt>
+  <wpt lat="48.860600" lon="2.337600"><name>Louvre</name></wpt>
+  <wpt lat="48.853000" lon="2.349900"><ele>34.5</ele><name>Notre-Dame de Paris</name></wpt>
+  <wpt lat="48.886700" lon="2.343100"><name>Sacré-Cœur</name></wpt>
+  <wpt lat="48.873800" lon="2.295000"/>
+  <rte>
+    <name>Paris walk</name>
+    <rtept lat="48.858400" lon="2.294500"><name>Start</name></rtept>
+    <rtept lat="48.860600" lon="2.337600"><name>Louvre</name></rtept>
+    <rtept lat="48.853000" lon="2.349900"><name>Notre-Dame</name></rtept>
+  </rte>
+</gpx>
