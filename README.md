@@ -40,8 +40,9 @@ Main carousel (9 pages: position, navigate, speed, GNSS, time and sun, trip, lin
 | hold, speed page | cycle km/h, mph, kn (also changes altitude, trip and speed alarm units) |
 | hold, trip page | reset the trip |
 | hold, settings page | open the settings carousel |
-| hold, position page | menu: mark here, track log on / off, screen off, back |
+| hold, position page | menu: mark here, go to last mark (once one exists), go to waypoint (once there are any), track log on / off, screen off, back |
 | hold, navigate page with a target | navigation menu: pause / resume, stop, back |
+| hold, navigate page without a target | waypoint picker: press = next, hold = go there |
 | hold, other pages | screen off |
 
 Settings carousel (one screen per setting): **short** = next screen, **hold** = edit it.
@@ -142,6 +143,13 @@ OpenCPN-class software and LNS clients can show and steer it without knowing Nav
 the log. While moving with a fix the device records a point about every 10 m (sooner in turns) into a 128 KB flash ring
 that keeps the last 8160 points, survives firmware updates and a power cut, and is exported with `trk-get` as GPX with
 time and altitude. The TRIP page shows how many points are logged. Details: `docs/NAVLINK.md` section 6.3.1.
+
+**Going to a waypoint from the device (since 0.8).** No host needed: *LAST MARK* in the POSITION menu starts navigation to
+the newest mark (the menu shows its name and distance), and *GO TO...* or a hold on the NAVIGATE page (when there is no
+target) opens a picker over every waypoint: marks first, newest first, then the rest nearest first (by name without a fix).
+Each entry shows the distance and direction from where you are. Press = next entry, hold = go there; the last entry is Back.
+
+![Go to from the device](docs/renders/goto-landscape.png)
 
 ![Mark here and track log](docs/renders/mark-landscape.png)
 

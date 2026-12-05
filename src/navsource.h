@@ -24,4 +24,15 @@ public:
     virtual bool trackEnabled() const = 0;
     virtual void setTrackEnabled(bool on) = 0;
     virtual bool clearTrack() = 0;
+    // Waypoints to pick from, in the order of navlink::pickOrder. Returns the number written.
+    struct PickEntry {
+        uint32_t id;
+        char name[25];
+        int32_t lat, lon; // degrees x 1e7
+        bool mark;
+    };
+    static const uint16_t kPickMax = 128;
+    virtual uint16_t pickList(PickEntry *out, uint16_t cap, bool haveFix, double lat, double lon) = 0;
+    virtual bool lastMark(PickEntry &e) = 0;   // the newest mark, if any
+    virtual bool gotoWaypoint(uint32_t id) = 0; // start navigating to it
 };

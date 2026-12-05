@@ -219,6 +219,56 @@ Status WaypointStore::put(const Waypoint &w)
     return S_OK;
 }
 
+static char lowerAscii(char c) { return c >= 'A' && c <= 'Z' ? (char)(c + 32) : c; }
+
+static int cmpName(const char *a, const char *b)
+{
+    while (*a && lowerAscii(*a) == lowerAscii(*b)) { a++; b++; }
+    return (int)(uint8_t)lowerAscii(*a) - (int)(uint8_t)lowerAscii(*b);
+}
+
+size_t pickOrder(const WaypointStore &s, bool haveFix, double lat, double lon, uint16_t *order, size_t cap)
+{
+    double dist[NAVLINK_MAX_WP];
+    size_t n = 0;
+    for (size_t i = 0; i < s.count() && n < cap; i++) {
+        const Waypoint *w = s.at(i);
+        if (w->flags & 1) continue; // hidden
+        dist[i] = haveFix ? nav::distanceM(lat, lon, w->lat / 1e7, w->lon / 1e7) : 0;
+        order[n++] = (uint16_t)i;
+    }
+    // insertion sort: a few hundred comparisons at most
+    for (size_t i = 1; i < n; i++) {
+        uint16_t cur = order[i];
+        const Waypoint *c = s.at(cur);
+        size_t j = i;
+        while (j > 0) {
+            uint16_t prev = order[j - 1];
+            const Waypoint *p = s.at(prev);
+            bool cm = (c->id & 0x80000000u) != 0, pm = (p->id & 0x80000000u) != 0;
+            bool before;
+            if (cm != pm) before = cm;
+            else if (cm) before = (c->id & 0x7FFFFFFFu) > (p->id & 0x7FFFFFFFu);
+            else if (haveFix && dist[cur] != dist[prev]) before = dist[cur] < dist[prev];
+            else before = cmpName(c->name, p->name) < 0;
+            if (!before) break;
+            order[j] = prev;
+            j--;
+        }
+        order[j] = cur;
+    }
+    return n;
+}
+
+bool Server::gotoWaypoint(uint32_t id, uint32_t nowMs)
+{
+    const Waypoint *w = store_.find(id);
+    if (!w) return false;
+    eng_.startGoto(w->lat / 1e7, w->lon / 1e7, w->name, w->radius, nowMs);
+    dirty_ = true;
+    return true;
+}
+
 Status markWaypoint(WaypointStore &s, double lat, double lon, int altM, Waypoint *out)
 {
     uint32_t n = 0;
@@ -700,9 +750,7 @@ void Server::navGoto(uint8_t ch, const Frame &f, uint32_t now)
     if (kind == 0) {
         uint32_t id = r.u32();
         if (!r.ok) { reply(ch, f.type, f.seq, S_MALFORMED); return; }
-        const Waypoint *w = store_.find(id);
-        if (!w) { reply(ch, f.type, f.seq, S_NOT_FOUND); return; }
-        eng_.startGoto(w->lat / 1e7, w->lon / 1e7, w->name, w->radius, now);
+        if (!gotoWaypoint(id, now)) { reply(ch, f.type, f.seq, S_NOT_FOUND); return; }
     } else if (kind == 1) {
         int32_t lat = r.i32(), lon = r.i32();
         char name[25] = "";

@@ -83,6 +83,38 @@ bool NavApp::clearTrack()
     return _trk.clear();
 }
 
+static void fillPick(NavSource::PickEntry &e, const navlink::Waypoint &w)
+{
+    e.id = w.id;
+    strncpy(e.name, w.name, sizeof e.name - 1);
+    e.name[sizeof e.name - 1] = 0;
+    e.lat = w.lat;
+    e.lon = w.lon;
+    e.mark = (w.id & 0x80000000u) != 0;
+}
+
+uint16_t NavApp::pickList(PickEntry *out, uint16_t cap, bool haveFix, double lat, double lon)
+{
+    static uint16_t order[NAVLINK_MAX_WP];
+    size_t n = navlink::pickOrder(_store, haveFix, lat, lon, order, cap < NAVLINK_MAX_WP ? cap : NAVLINK_MAX_WP);
+    for (size_t i = 0; i < n; i++) fillPick(out[i], *_store.at(order[i]));
+    return (uint16_t)n;
+}
+
+bool NavApp::lastMark(PickEntry &e)
+{
+    const navlink::Waypoint *best = nullptr;
+    for (size_t i = 0; i < _store.count(); i++) {
+        const navlink::Waypoint *w = _store.at(i);
+        if ((w->id & 0x80000000u) && !(w->flags & 1) && (!best || (w->id & 0x7FFFFFFFu) > (best->id & 0x7FFFFFFFu))) best = w;
+    }
+    if (!best) return false;
+    fillPick(e, *best);
+    return true;
+}
+
+bool NavApp::gotoWaypoint(uint32_t id) { return _server->gotoWaypoint(id, millis()); }
+
 NavSource::MarkResult NavApp::markHere(char *name, size_t cap)
 {
     if (!_fixMs || millis() - _fixMs > 3000) return MARK_NO_FIX;

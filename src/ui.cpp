@@ -31,7 +31,7 @@ static void applyPalette(bool night)
 // entries of the navigation menu
 enum { NM_PAUSE, NM_NEXT, NM_PREV, NM_REVERSE, NM_STOP, NM_BACK };
 // entries of the position menu (hold on the POSITION page)
-enum { PM_MARK, PM_TRACK, PM_OFF, PM_BACK, PM_ITEMS };
+enum { PM_MARK, PM_LAST, PM_LIST, PM_TRACK, PM_OFF, PM_BACK };
 enum { P_POS, P_NAV, P_SPEED, P_GNSS, P_TIME, P_TRIP, P_LINKS, P_BLE, P_SET, PAGES };
 enum { S_ORIENT, S_BRIGHT, S_NIGHT, S_TIMEOUT, S_LED, S_COORD, S_TZ, S_SPEED, S_RATE, S_GPSRESET, S_LOWBAT, S_BLEPIN, S_TRACK, S_TRKCLEAR, S_FORGET, S_POWER, S_BACK, SET_ITEMS };
 static bool isConfirmItem(uint8_t s) { return s == S_GPSRESET || s == S_FORGET || s == S_POWER || s == S_TRKCLEAR; }
@@ -237,7 +237,8 @@ void Ui::onShort()
     case MODE_MAIN: _page = (_page + 1) % PAGES; break;
     case MODE_SETTINGS: _sel = (_sel + 1) % SET_ITEMS; break;
     case MODE_NAV: _navSel = (_navSel + 1) % navMenuCount(); break;
-    case MODE_POS: _posSel = (_posSel + 1) % PM_ITEMS; break;
+    case MODE_POS: _posSel = (_posSel + 1) % posMenuCount(); break;
+    case MODE_PICK: _pickSel = (_pickSel + 1) % (_pickN + 1); break; // the last entry is BACK
     default: editNext(); break;
     }
 }
@@ -272,6 +273,11 @@ void Ui::onLong(Gnss &gnss, Battery &bat, Links &links, Trip &trip)
         } else if (_page == P_POS && _nav) {
             _mode = MODE_POS;
             _posSel = 0;
+            _hasMark = _nav->lastMark(_lastMark);
+            NavSource::PickEntry tmp[1];
+            _wpCount = _nav->pickList(tmp, 1, false, 0, 0); // are there any waypoints to list
+        } else if (_page == P_NAV && _nav && !_nav->navState().active) {
+            openPicker(gnss);
         } else if (_page == P_NAV && _nav && _nav->navState().active) {
             _mode = MODE_NAV;
             _navSel = 0;
@@ -298,7 +304,7 @@ void Ui::onLong(Gnss &gnss, Battery &bat, Links &links, Trip &trip)
         break;
     case MODE_POS:
         if (_nav) {
-            switch (_posSel) {
+            switch (posMenuId(_posSel)) {
             case PM_MARK: {
                 char name[28];
                 NavSource::MarkResult r = _nav->markHere(name, sizeof name);
@@ -315,10 +321,20 @@ void Ui::onLong(Gnss &gnss, Battery &bat, Links &links, Trip &trip)
                 _nav->setTrackEnabled(!_nav->trackEnabled());
                 showToast(_nav->trackEnabled() ? "TRACK LOG ON" : "TRACK LOG OFF", _nav->trackEnabled() ? C_OK : C_WARN);
                 break;
+            case PM_LAST:
+                if (_hasMark && _nav->gotoWaypoint(_lastMark.id)) _page = P_NAV;
+                break;
+            case PM_LIST:
+                openPicker(gnss);
+                return; // the picker keeps the screen
             case PM_OFF: setBacklight(false); break;
             default: break;
             }
         }
+        _mode = MODE_MAIN;
+        break;
+    case MODE_PICK:
+        if (_nav && _pickSel < _pickN && _nav->gotoWaypoint(_pick[_pickSel].id)) _page = P_NAV;
         _mode = MODE_MAIN;
         break;
     case MODE_SETTINGS:
@@ -423,6 +439,8 @@ void Ui::draw(Gnss &gnss, Battery &bat, Links &links, Trip &trip)
         screenNavMenu();
     } else if (_mode == MODE_POS) {
         screenPosMenu(gnss);
+    } else if (_mode == MODE_PICK) {
+        screenPick(gnss);
     } else if (_mode != MODE_MAIN) {
         screenSettings();
     } else {
@@ -550,7 +568,7 @@ void Ui::statusBar(Gnss &gnss, Battery &bat, Links &links)
     text(3, 4, 1, col, b);
 
     // page dots (the settings screens keep the Settings dot lit)
-    uint8_t cur = _mode == MODE_MAIN ? _page : _mode == MODE_NAV ? P_NAV : _mode == MODE_POS ? P_POS : P_SET;
+    uint8_t cur = _mode == MODE_MAIN ? _page : _mode == MODE_NAV ? P_NAV : _mode == MODE_POS || _mode == MODE_PICK ? _page : P_SET;
     int dx = pt ? W() - 3 - (PAGES * 8) + 4 : 70;
     int dy = pt ? 21 : 7;
     for (uint8_t i = 0; i < PAGES; i++)
@@ -986,8 +1004,8 @@ void Ui::pageNav()
         int cy = top + (H() - top) / 2;
         textCFit(xc, cy - 26, 2, C_ACC, "NAVIGATE");
         textCFit(xc, cy, 1, C_FG, "no target");
-        textCFit(xc, cy + 16, 1, C_DIM, "send a waypoint from");
-        textCFit(xc, cy + 28, 1, C_DIM, "the app (NavLink)");
+        textCFit(xc, cy + 16, 1, C_FG, "hold: pick a waypoint");
+        textCFit(xc, cy + 28, 1, C_DIM, "or send from the app");
         return;
     }
     bool imperial = _unit == 1;
@@ -1103,6 +1121,77 @@ void Ui::drawToast()
     textCFit(W() / 2, y + h / 2 - 7, 2, _toastColor, fold(_toast));
 }
 
+uint8_t Ui::posMenuCount() const
+{
+    return 4 + (_hasMark ? 1 : 0) + (_wpCount ? 1 : 0);
+}
+
+// MARK HERE, GO TO LAST MARK (when there is one), GO TO WAYPOINT (when there are some), TRACK, SCREEN OFF, BACK
+uint8_t Ui::posMenuId(uint8_t i) const
+{
+    uint8_t ids[6], n = 0;
+    ids[n++] = PM_MARK;
+    if (_hasMark) ids[n++] = PM_LAST;
+    if (_wpCount) ids[n++] = PM_LIST;
+    ids[n++] = PM_TRACK;
+    ids[n++] = PM_OFF;
+    ids[n++] = PM_BACK;
+    return ids[i % n];
+}
+
+void Ui::openPicker(Gnss &gnss)
+{
+    if (!_nav) return;
+    bool have = gnss.fix() && gnss.gps.location.isValid();
+    _pickN = _nav->pickList(_pick, NavSource::kPickMax, have, have ? gnss.gps.location.lat() : 0.0, have ? gnss.gps.location.lng() : 0.0);
+    _pickSel = 0;
+    _mode = MODE_PICK;
+}
+
+// "250 m NE": distance and direction from here, or "no fix"
+static void fmtTarget(char *out, size_t n, const NavSource::PickEntry &e, Gnss &gnss, bool imperial)
+{
+    if (!gnss.fix() || !gnss.gps.location.isValid()) {
+        snprintf(out, n, "no fix");
+        return;
+    }
+    double la = gnss.gps.location.lat(), lo = gnss.gps.location.lng();
+    double d = nav::distanceM(la, lo, e.lat / 1e7, e.lon / 1e7);
+    char ds[16];
+    fmtDistance(ds, sizeof ds, (uint32_t)(d * 10.0 + 0.5), imperial);
+    snprintf(out, n, "%s %s", ds, cardinal(nav::bearingDeg(la, lo, e.lat / 1e7, e.lon / 1e7)));
+}
+
+void Ui::screenPick(Gnss &gnss)
+{
+    int top = portrait() ? 30 : 17;
+    int xc = W() / 2;
+    int mid = top + (H() - top) / 2 - 4;
+    char b[40];
+    if (_pickN == 0) {
+        textC(xc, top + 4, 1, C_DIM, "GO TO");
+        textCFit(xc, mid - 8, 2, C_WARN, "NO WAYPOINTS");
+        textCFit(xc, mid + 14, 1, C_DIM, "send some from the app");
+        textCFit(xc, H() - 11, 1, C_DIM, "hold: back");
+        return;
+    }
+    if (_pickSel >= _pickN) {
+        textC(xc, top + 4, 1, C_DIM, "GO TO");
+        textGC(xc, mid, 3, C_FG, "BACK");
+        textCFit(xc, H() - 22, 1, C_DIM, "press: first");
+        textCFit(xc, H() - 11, 1, C_DIM, "hold: leave");
+        return;
+    }
+    const NavSource::PickEntry &e = _pick[_pickSel];
+    snprintf(b, sizeof b, "%s  %u/%u", e.mark ? "MARK" : "WAYPOINT", (unsigned)(_pickSel + 1), (unsigned)_pickN);
+    textC(xc, top + 4, 1, e.mark ? C_OK : C_DIM, b);
+    textCFit(xc, mid - 8, 2, e.mark ? C_OK : C_ACC, fold(e.name));
+    fmtTarget(b, sizeof b, e, gnss, _unit == 1);
+    textCFit(xc, mid + 16, 2, C_FG, b);
+    textCFit(xc, H() - 22, 1, C_DIM, "press: next");
+    textCFit(xc, H() - 11, 1, C_DIM, "hold: go there");
+}
+
 void Ui::screenPosMenu(Gnss &gnss)
 {
     int top = portrait() ? 30 : 17;
@@ -1113,11 +1202,21 @@ void Ui::screenPosMenu(Gnss &gnss)
     uint32_t n = _nav ? _nav->trackCount() : 0;
     snprintf(b, sizeof b, "%s  |  LOG %s %lu", fix ? "fix OK" : "no fix", _nav && _nav->trackEnabled() ? "ON" : "OFF", (unsigned long)n);
     textCFit(xc, top + (portrait() ? 22 : 18), 1, fix ? C_FG : C_WARN, b);
-    static const char *names[PM_ITEMS] = {"MARK HERE", "TRACK", "SCREEN OFF", "BACK"};
+    static const char *names[] = {"MARK HERE", "LAST MARK", "GO TO...", "TRACK", "SCREEN OFF", "BACK"};
+    uint8_t id = posMenuId(_posSel);
     char item[20];
-    if (_posSel == PM_TRACK) snprintf(item, sizeof item, "TRACK %s", _nav && _nav->trackEnabled() ? "OFF" : "ON");
-    else strcpy(item, names[_posSel % PM_ITEMS]);
-    textGC(xc, top + (H() - top) / 2 - 4, 3, _posSel == PM_MARK ? C_ACC : C_FG, item);
+    if (id == PM_TRACK) snprintf(item, sizeof item, "TRACK %s", _nav && _nav->trackEnabled() ? "OFF" : "ON");
+    else strcpy(item, names[id]);
+    textGC(xc, top + (H() - top) / 2 - 4, 3, id == PM_MARK || id == PM_LAST || id == PM_LIST ? C_ACC : C_FG, item);
+    if (id == PM_LAST) { // which mark, and how far
+        char d[24];
+        fmtTarget(d, sizeof d, _lastMark, gnss, _unit == 1);
+        snprintf(b, sizeof b, "%s: %s", fold(_lastMark.name), d);
+        textCFit(xc, top + (H() - top) / 2 + 22, 1, C_OK, b);
+    } else if (id == PM_LIST) {
+        snprintf(b, sizeof b, "%u waypoints", (unsigned)_wpCount);
+        textCFit(xc, top + (H() - top) / 2 + 22, 1, C_DIM, b);
+    }
     textCFit(xc, H() - 22, 1, C_DIM, "press: next");
     textCFit(xc, H() - 11, 1, C_DIM, "hold: do it");
 }

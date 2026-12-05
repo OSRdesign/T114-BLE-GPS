@@ -83,6 +83,20 @@ struct FakeNav : NavSource {
     bool trackEnabled() const override { return trkOn; }
     void setTrackEnabled(bool on) override { trkOn = on; }
     bool clearTrack() override { trkN = 0; return true; }
+    std::vector<PickEntry> picks;
+    uint32_t wentTo = 0;
+    uint16_t pickList(PickEntry *out, uint16_t cap, bool, double, double) override
+    {
+        uint16_t n = 0;
+        for (const PickEntry &p : picks) if (n < cap) out[n++] = p;
+        return n;
+    }
+    bool lastMark(PickEntry &e) override
+    {
+        for (const PickEntry &p : picks) if (p.mark) { e = p; return true; }
+        return false;
+    }
+    bool gotoWaypoint(uint32_t id) override { wentTo = id; return true; }
     void pump()
     {
         nav::Event e;
@@ -269,6 +283,73 @@ static void routeScenes(const char *dir, const char *rn)
     fakeNav.stopNav();
 }
 
+// go to from the device: the position menu entries and the waypoint picker
+static void addPick(std::vector<NavSource::PickEntry> &v, uint32_t id, const char *name, double lat, double lon, bool mark)
+{
+    NavSource::PickEntry e;
+    e.id = id;
+    memset(e.name, 0, sizeof e.name);
+    strncpy(e.name, name, 24);
+    e.lat = (int32_t)(lat * 1e7);
+    e.lon = (int32_t)(lon * 1e7);
+    e.mark = mark;
+    v.push_back(e);
+}
+
+static void pickScenes(const char *dir, const char *rn)
+{
+    char name[64];
+    fakeNav.picks.clear();
+    addPick(fakeNav.picks, 0x80000003u, "Mark 3", 48.8583, 2.2931, true);
+    addPick(fakeNav.picks, 0x80000001u, "Mark 1", 48.8606, 2.3376, true);
+    addPick(fakeNav.picks, 11, "Tour Eiffel", 48.8584, 2.2945, false);
+    addPick(fakeNav.picks, 12, "Sacr\xC3\xA9-C\xC5\x93ur", 48.8867, 2.3431, false);
+    ui = Ui();
+    ui.begin();
+    ui._lastActivity = g_ms;
+    update();
+    press(true);                       // position menu
+    press(false);                      // LAST MARK
+    ui._lastActivity = g_ms;
+    snprintf(name, sizeof name, "pick_%s_last", rn);
+    shot(dir, name);
+    press(false);                      // GO TO...
+    ui._lastActivity = g_ms;
+    snprintf(name, sizeof name, "pick_%s_menu_list", rn);
+    shot(dir, name);
+    press(true);                       // the picker opens on the newest mark
+    ui._lastActivity = g_ms;
+    snprintf(name, sizeof name, "pick_%s_mark", rn);
+    shot(dir, name);
+    press(false); press(false); press(false); // 4th entry: an accented name
+    ui._lastActivity = g_ms;
+    snprintf(name, sizeof name, "pick_%s_wp", rn);
+    shot(dir, name);
+    press(false);                      // BACK
+    ui._lastActivity = g_ms;
+    snprintf(name, sizeof name, "pick_%s_back", rn);
+    shot(dir, name);
+    press(false); press(false);        // entry 2, then go there
+    press(true);
+    fprintf(stderr, "went to %u\n", (unsigned)fakeNav.wentTo);
+    // the NAVIGATE page with no target offers the picker
+    fakeNav.eng.stop(g_ms);
+    fakeNav.pump();
+    ui = Ui();
+    ui.begin();
+    ui._lastActivity = g_ms;
+    update();
+    press(false);                      // NAV page
+    ui._lastActivity = g_ms;
+    snprintf(name, sizeof name, "pick_%s_navpage", rn);
+    shot(dir, name);
+    fakeNav.picks.clear();
+    press(true);                       // hold: picker without waypoints
+    ui._lastActivity = g_ms;
+    snprintf(name, sizeof name, "pick_%s_empty", rn);
+    shot(dir, name);
+}
+
 // mark here and the track log: the position menu, the confirmations
 static void markScenes(const char *dir, const char *rn)
 {
@@ -400,6 +481,7 @@ int main(int argc, char **argv)
         navScenes(dir, rotName[r]);
         routeScenes(dir, rotName[r]);
         markScenes(dir, rotName[r]);
+        pickScenes(dir, rotName[r]);
     }
 
     // settings carousel (landscape and portrait), with a few non-default values

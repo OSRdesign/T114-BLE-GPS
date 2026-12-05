@@ -124,6 +124,10 @@ private:
     uint32_t rev_ = 0;
 };
 
+// The order in which the device lists waypoints to pick from: marks first, newest first; then the others, nearest first when
+// a position is known, otherwise by name. Hidden waypoints (flag bit 0) are left out. Writes indexes into the store.
+size_t pickOrder(const WaypointStore &s, bool haveFix, double lat, double lon, uint16_t *order, size_t cap);
+
 // "Mark here": a waypoint made on the device. Id has bit 31 set and counts up (Mark 1, Mark 2, ...), never reusing a
 // number that is still in the store. S_FULL when the store has no room.
 Status markWaypoint(WaypointStore &s, double lat, double lon, int altM, Waypoint *out = nullptr);
@@ -258,6 +262,7 @@ public:
         : store_(s), routes_(r), eng_(e), caps_(c), emit_(emit), ctx_(ctx) {}
     void setPersist(PersistFn fn, void *ctx) { persist_ = fn; persistCtx_ = ctx; }
     void setTrack(TrackAccess *t) { track_ = t; if (t) caps_.features |= F_TRACKLOG; }
+    bool gotoWaypoint(uint32_t id, uint32_t nowMs); // start navigating to a stored waypoint (false: unknown id)
     void localStoreChange() { dirty_ = true; storeChanged(); } // the device itself changed the waypoints (mark here)
 
     void handle(uint8_t channel, const Frame &f, uint32_t nowMs);  // process one request, answer on `channel`

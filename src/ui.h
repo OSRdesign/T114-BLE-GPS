@@ -13,7 +13,7 @@ public:
     void update(Gnss &gnss, Battery &bat, Links &links, Trip &trip, NavSource &nav);
     bool screenOn() const { return _bl; }
 private:
-    enum Mode : uint8_t { MODE_MAIN, MODE_SETTINGS, MODE_EDIT, MODE_NAV, MODE_POS };
+    enum Mode : uint8_t { MODE_MAIN, MODE_SETTINGS, MODE_EDIT, MODE_NAV, MODE_POS, MODE_PICK };
 
     void setBacklight(bool on);
     void applyRotation();
@@ -37,6 +37,10 @@ private:
     uint8_t navMenuId(uint8_t i) const;
     void screenNavMenu();
     void screenPosMenu(Gnss &gnss);
+    void screenPick(Gnss &gnss);
+    void openPicker(Gnss &gnss);
+    uint8_t posMenuCount() const;
+    uint8_t posMenuId(uint8_t i) const;
     void showToast(const char *text, uint16_t color);
     void drawToast();
     void drawArrow(int cx, int cy, int r, float deg, uint16_t color, bool filled);
@@ -50,6 +54,11 @@ private:
     uint8_t _sel = 0;  // settings carousel screen
     uint8_t _navSel = 0; // navigation menu entry
     uint8_t _posSel = 0; // position menu entry
+    bool _hasMark = false;      // the position menu offers GO TO LAST MARK
+    uint16_t _wpCount = 0;      // and GO TO WAYPOINT when there are some
+    NavSource::PickEntry _lastMark;
+    NavSource::PickEntry _pick[NavSource::kPickMax];
+    uint16_t _pickN = 0, _pickSel = 0;
     char _toast[28] = "";
     uint16_t _toastColor = 0;
     uint32_t _toastMs = 0;

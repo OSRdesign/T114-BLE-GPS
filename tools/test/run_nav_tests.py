@@ -29,6 +29,10 @@ track_test = build("track_test")
 rc = subprocess.call([track_test])
 if rc:
     sys.exit(rc)
+pick_test = build("pick_test")
+rc = subprocess.call([pick_test])
+if rc:
+    sys.exit(rc)
 
 
 # ---- independent geodesy: unit vectors (sphere, same radius) ----
