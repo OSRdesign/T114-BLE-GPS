@@ -1,6 +1,7 @@
 """Tests for the NavLink reference codec: python tools/test/navlink_test.py"""
 import os, random, struct, sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "navlink"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import navlink as n
 
 # CRC and COBS known answers
@@ -56,5 +57,11 @@ assert n.decode_nav_state(n.encode_nav_state(mode="goto"))["heading"] is None
 
 # strings are cut on a character boundary
 assert n.string("é" * 20, 24) == bytes([24]) + "é".encode() * 12
+
+# response vectors made from the firmware's own code (docs/navlink-vectors.json): CRC, COBS, layouts (no compiler needed)
+import json
+import navlink_vectors  # tools/test/navlink_vectors.py; `python tools/test/navlink_vectors.py` regenerates them from the C++ code and compares
+with open(navlink_vectors.OUT, encoding="utf-8") as f:
+    navlink_vectors.check_file(json.load(f))
 
 print("navlink tests passed")

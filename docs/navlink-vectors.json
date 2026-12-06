@@ -1,0 +1,567 @@
+{
+ "about": "NavLink v1 byte vectors (docs/NAVLINK.md section 5.6a). All integers little endian. framed = 0xC0 + COBS(body) + 0x00; body = type, seq, payload, crc16 (low byte first); payload of a response = status byte + body. Responses are device output, requests are what produced them.",
+ "produced_by": "tools/test/navlink_vectors.py: the real C++ server (lib/navlink, built with NAVLINK_MAX_WP=128, NAVLINK_MAX_RT=16, state limit 159744) driven by the requests in order through tools/test/navlink_sim.cpp; decoded fields come from the independent Python reference codec. Not captured from a physical device. Entries depend on the ones before them (order matters).",
+ "firmware": "0.10.0 (v1 frozen)",
+ "simulator_values": "device_id a0a1a2a3a4a5a6a7, model sim, fw test; free_bytes follows from the 159744 byte limit; times use a virtual clock starting at 1700000000",
+ "vectors": [
+  {
+   "name": "hello_empty",
+   "what": "HELLO on a device with no waypoints, routes or track",
+   "request": {
+    "type": 1,
+    "seq": 1,
+    "payload": "0107766563746f7273",
+    "body": "01010107766563746f72737a9e",
+    "framed": "c00e01010107766563746f72737a9e00"
+   },
+   "response": {
+    "type": 129,
+    "seq": 1,
+    "status": 0,
+    "payload": "0001f0005f00000080001000e8030000000000000000d66f0200a0a1a2a3a4a5a6a70373696d0474657374",
+    "body": "81010001f0005f00000080001000e8030000000000000000d66f0200a0a1a2a3a4a5a6a70373696d04746573748150",
+    "framed": "c00381010301f0025f01010280021003e8030101010101010104d66f0214a0a1a2a3a4a5a6a70373696d0474657374815000"
+   },
+   "decoded": {
+    "ver": 1,
+    "max_frame": 240,
+    "features": 95,
+    "max_wp": 128,
+    "max_rt": 16,
+    "max_pts": 1000,
+    "wp_count": 0,
+    "rt_count": 0,
+    "store_rev": 0,
+    "free_bytes": 159702,
+    "device_id": "a0a1a2a3a4a5a6a7",
+    "model": "sim",
+    "fw": "test"
+   },
+   "note": "device_id, model and fw are simulator values; a real device sends its FICR id, model T114 and fw such as 0.10.0. features 0x5f = waypoints, routes, nav, events, track log, config (bit 7 LNS output and bit 5 compass are not advertised by 0.10.0)"
+  },
+  {
+   "name": "wp_put_two",
+   "what": "WP_PUT of two waypoints (second has bit 31 set: made on the device, symbol 3, altitude unknown)",
+   "request": {
+    "type": 16,
+    "seq": 2,
+    "payload": "020700000040331f1de81c5e0123001e0000000b546f75722045696666656c0100008030891f1d80b064010080000003000a436166c3a9204d61726b",
+    "body": "1002020700000040331f1de81c5e0123001e0000000b546f75722045696666656c0100008030891f1d80b064010080000003000a436166c3a9204d61726ba38f",
+    "framed": "c0051002020701010a40331f1de81c5e0123021e01010e0b546f75722045696666656c01010a8030891f1d80b0640102800102030e0a436166c3a9204d61726ba38f00"
+   },
+   "response": {
+    "type": 144,
+    "seq": 2,
+    "status": 0,
+    "payload": "0002",
+    "body": "900200027d0c",
+    "framed": "c003900204027d0c00"
+   }
+  },
+  {
+   "name": "wp_list",
+   "what": "WP_LIST start 0, max 0 (all that fit)",
+   "request": {
+    "type": 18,
+    "seq": 3,
+    "payload": "000000",
+    "body": "120300000009ca",
+    "framed": "c003120301010309ca00"
+   },
+   "response": {
+    "type": 146,
+    "seq": 3,
+    "status": 0,
+    "payload": "000200020700000040331f1de81c5e0123001e0000000b546f75722045696666656c0100008030891f1d80b064010080000003000a436166c3a9204d61726b",
+    "body": "9203000200020700000040331f1de81c5e0123001e0000000b546f75722045696666656c0100008030891f1d80b064010080000003000a436166c3a9204d61726b0568",
+    "framed": "c0039203020203020701010a40331f1de81c5e0123021e01010e0b546f75722045696666656c01010a8030891f1d80b0640102800102030e0a436166c3a9204d61726b056800"
+   },
+   "decoded": {
+    "total": 2,
+    "waypoints": [
+     {
+      "id": 7,
+      "lat": 48.8584,
+      "lon": 2.2945,
+      "alt": 35,
+      "radius": 30,
+      "symbol": 0,
+      "flags": 0,
+      "name": "Tour Eiffel"
+     },
+     {
+      "id": 2147483649,
+      "lat": 48.8606,
+      "lon": 2.3376,
+      "alt": null,
+      "radius": 0,
+      "symbol": 3,
+      "flags": 0,
+      "name": "Café Mark"
+     }
+    ]
+   }
+  },
+  {
+   "name": "rt_begin",
+   "what": "RT_BEGIN id 0x1234, 3 points, name 'Paris walk'",
+   "request": {
+    "type": 32,
+    "seq": 4,
+    "payload": "341200000000000300000000000a50617269732077616c6b",
+    "body": "2004341200000000000300000000000a50617269732077616c6b3ed0",
+    "framed": "c00520043412010101010203010101010e0a50617269732077616c6b3ed000"
+   },
+   "response": {
+    "type": 160,
+    "seq": 4,
+    "status": 0,
+    "payload": "00",
+    "body": "a00400c4bd",
+    "framed": "c003a00403c4bd00"
+   }
+  },
+  {
+   "name": "rt_points",
+   "what": "RT_POINTS start 0, 3 points",
+   "request": {
+    "type": 33,
+    "seq": 5,
+    "payload": "00000340331f1de81c5e010105537461727430891f1d80b0640101064c6f7576726550601e1df8906601000a4e6f7472652d44616d65",
+    "body": "210500000340331f1de81c5e010105537461727430891f1d80b0640101064c6f7576726550601e1df8906601000a4e6f7472652d44616d6575db",
+    "framed": "c003210501290340331f1de81c5e010105537461727430891f1d80b0640101064c6f7576726550601e1df89066010e0a4e6f7472652d44616d6575db00"
+   },
+   "response": {
+    "type": 161,
+    "seq": 5,
+    "status": 0,
+    "payload": "000300",
+    "body": "a1050003002f78",
+    "framed": "c003a1050203032f7800"
+   },
+   "decoded": {
+    "next_expected": 3
+   }
+  },
+  {
+   "name": "rt_end",
+   "what": "RT_END with the zlib CRC-32 of the point records",
+   "request": {
+    "type": 34,
+    "seq": 6,
+    "payload": "48e66e25",
+    "body": "220648e66e25f1d8",
+    "framed": "c009220648e66e25f1d800"
+   },
+   "response": {
+    "type": 162,
+    "seq": 6,
+    "status": 0,
+    "payload": "002d11000003000000",
+    "body": "a206002d11000003000000191d",
+    "framed": "c003a206032d11010203010103191d00"
+   },
+   "decoded": {
+    "length_m": 4397,
+    "store_rev": 3
+   }
+  },
+  {
+   "name": "rt_list",
+   "what": "RT_LIST start 0, max 0",
+   "request": {
+    "type": 37,
+    "seq": 7,
+    "payload": "000000",
+    "body": "2507000000c26b",
+    "framed": "c0032507010103c26b00"
+   },
+   "response": {
+    "type": 165,
+    "seq": 7,
+    "status": 0,
+    "payload": "000100013412000000000003002d1100000a50617269732077616c6b",
+    "body": "a507000100013412000000000003002d1100000a50617269732077616c6b7d43",
+    "framed": "c003a507020104013412010101010203032d11010e0a50617269732077616c6b7d4300"
+   },
+   "decoded": {
+    "total": 1,
+    "routes": [
+     {
+      "id": 4660,
+      "loop": false,
+      "corridor": 0,
+      "npoints": 3,
+      "length_m": 4397,
+      "name": "Paris walk"
+     }
+    ]
+   }
+  },
+  {
+   "name": "rt_get",
+   "what": "RT_GET id 0x1234, start 0, max 0",
+   "request": {
+    "type": 38,
+    "seq": 8,
+    "payload": "34120000000000",
+    "body": "26083412000000000053f2",
+    "framed": "c00526083412010101010353f200"
+   },
+   "response": {
+    "type": 166,
+    "seq": 8,
+    "status": 0,
+    "payload": "00030000000340331f1de81c5e010105537461727430891f1d80b0640101064c6f7576726550601e1df8906601000a4e6f7472652d44616d65",
+    "body": "a60800030000000340331f1de81c5e010105537461727430891f1d80b0640101064c6f7576726550601e1df8906601000a4e6f7472652d44616d65e41b",
+    "framed": "c003a60802030101290340331f1de81c5e010105537461727430891f1d80b0640101064c6f7576726550601e1df89066010e0a4e6f7472652d44616d65e41b00"
+   },
+   "decoded": {
+    "npoints": 3,
+    "start": 0,
+    "points": [
+     {
+      "lat": 48.8584,
+      "lon": 2.2945,
+      "announce": true,
+      "must_reach": false,
+      "label": "Start"
+     },
+     {
+      "lat": 48.8606,
+      "lon": 2.3376,
+      "announce": true,
+      "must_reach": false,
+      "label": "Louvre"
+     },
+     {
+      "lat": 48.853,
+      "lon": 2.3499,
+      "announce": false,
+      "must_reach": false,
+      "label": "Notre-Dame"
+     }
+    ]
+   }
+  },
+  {
+   "name": "trk_info",
+   "what": "TRK_INFO after three logged points (times are the simulator's virtual UTC clock)",
+   "request": {
+    "type": 96,
+    "seq": 9,
+    "payload": "",
+    "body": "60090c87",
+    "framed": "c00560090c8700"
+   },
+   "response": {
+    "type": 224,
+    "seq": 9,
+    "status": 0,
+    "payload": "0003000000fc0300000100f1536502f15365",
+    "body": "e0090003000000fc0300000100f1536502f153658bf1",
+    "framed": "c003e0090203010103fc030102010af1536502f153658bf100"
+   },
+   "decoded": {
+    "count": 3,
+    "capacity": 1020,
+    "enabled": true,
+    "first_time": 1700000000,
+    "last_time": 1700000002
+   }
+  },
+  {
+   "name": "trk_read",
+   "what": "TRK_READ start 0, max 0 (up to 15 points; the first point starts a segment, flag bit 0)",
+   "request": {
+    "type": 97,
+    "seq": 10,
+    "payload": "0000000000",
+    "body": "610a0000000000b77c",
+    "framed": "c003610a0101010103b77c00"
+   },
+   "response": {
+    "type": 225,
+    "seq": 10,
+    "status": 0,
+    "payload": "00000000000340331f1d60095e0100f1536564000140331f1d70305e0101f1536564000040331f1d80575e0102f15365640000",
+    "body": "e10a00000000000340331f1d60095e0100f1536564000140331f1d70305e0101f1536564000040331f1d80575e0102f15365640000c093",
+    "framed": "c003e10a010101010a0340331f1d60095e0105f15365640f0140331f1d70305e0101f1536564010e40331f1d80575e0102f15365640103c09300"
+   },
+   "decoded": {
+    "start": 0,
+    "points": [
+     {
+      "lat": 48.8584,
+      "lon": 2.294,
+      "time": 1700000000,
+      "alt": 100,
+      "segment_start": true,
+      "damaged": false
+     },
+     {
+      "lat": 48.8584,
+      "lon": 2.295,
+      "time": 1700000001,
+      "alt": 100,
+      "segment_start": false,
+      "damaged": false
+     },
+     {
+      "lat": 48.8584,
+      "lon": 2.296,
+      "time": 1700000002,
+      "alt": 100,
+      "segment_start": false,
+      "damaged": false
+     }
+    ]
+   }
+  },
+  {
+   "name": "nav_goto",
+   "what": "NAV_GOTO stored waypoint 7",
+   "request": {
+    "type": 48,
+    "seq": 11,
+    "payload": "0007000000",
+    "body": "300b0007000000cc3a",
+    "framed": "c003300b0207010103cc3a00"
+   },
+   "response": {
+    "type": 176,
+    "seq": 11,
+    "status": 0,
+    "payload": "00",
+    "body": "b00b0099ee",
+    "framed": "c003b00b0399ee00"
+   }
+  },
+  {
+   "name": "stream_set_nav",
+   "what": "STREAM_SET mask 1 (NAV_STATE once a second while navigating)",
+   "request": {
+    "type": 3,
+    "seq": 12,
+    "payload": "01",
+    "body": "030c0180c0",
+    "framed": "c006030c0180c000"
+   },
+   "response": {
+    "type": 131,
+    "seq": 12,
+    "status": 0,
+    "payload": "00",
+    "body": "830c00fbeb",
+    "framed": "c003830c03fbeb00"
+   }
+  },
+  {
+   "name": "nav_state_get",
+   "what": "NAV_STATE_GET",
+   "request": {
+    "type": 51,
+    "seq": 13,
+    "payload": "",
+    "body": "330d649c",
+    "framed": "c005330d649c00"
+   },
+   "response": {
+    "type": 179,
+    "seq": 13,
+    "status": 0,
+    "payload": "000501000000000000010040331f1de81c5e012823401f6f1500000000000025020000880100008c00",
+    "body": "b30d000501000000000000010040331f1de81c5e012823401f6f1500000000000025020000880100008c00d614",
+    "framed": "c003b30d030501010101010102010f40331f1de81c5e012823401f6f1501010101010325020103880101028c03d61400"
+   },
+   "decoded": {
+    "active": true,
+    "paused": false,
+    "gps_ok": true,
+    "arrived": false,
+    "off_route": false,
+    "heading_valid": true,
+    "mode": "goto",
+    "route_id": 0,
+    "leg": 0,
+    "legs": 1,
+    "target": [
+     48.8584,
+     2.2945
+    ],
+    "bearing": 90.0,
+    "heading": 80.0,
+    "distance_m": 548.7,
+    "xte_m": 0.0,
+    "remaining_m": 549,
+    "eta_s": 392,
+    "speed_ms": 1.4
+   }
+  },
+  {
+   "name": "nav_state_event",
+   "what": "NAV_STATE sent by the device on its own (type 0x40, its running seq, no status byte), STREAM_SET mask 1",
+   "response": {
+    "type": 64,
+    "seq": 1,
+    "status": null,
+    "payload": "0501000000000000010040331f1de81c5e012823401f6f1500000000000025020000880100008c00",
+    "body": "40010501000000000000010040331f1de81c5e012823401f6f1500000000000025020000880100008c00e990",
+    "framed": "c00540010501010101010102010f40331f1de81c5e012823401f6f1501010101010325020103880101028c03e99000"
+   },
+   "decoded": {
+    "active": true,
+    "paused": false,
+    "gps_ok": true,
+    "arrived": false,
+    "off_route": false,
+    "heading_valid": true,
+    "mode": "goto",
+    "route_id": 0,
+    "leg": 0,
+    "legs": 1,
+    "target": [
+     48.8584,
+     2.2945
+    ],
+    "bearing": 90.0,
+    "heading": 80.0,
+    "distance_m": 548.7,
+    "xte_m": 0.0,
+    "remaining_m": 549,
+    "eta_s": 392,
+    "speed_ms": 1.4
+   },
+   "note": "no request: the frame is a device to host event, the payload is the 40 byte nav state record of section 5.4"
+  },
+  {
+   "name": "err_not_found",
+   "what": "RT_GET of an unknown route id -> NOT_FOUND (4)",
+   "request": {
+    "type": 38,
+    "seq": 14,
+    "payload": "77770000000000",
+    "body": "260e77770000000000ef6b",
+    "framed": "c005260e77770101010103ef6b00"
+   },
+   "response": {
+    "type": 166,
+    "seq": 14,
+    "status": 4,
+    "payload": "04",
+    "body": "a60e042ba0",
+    "framed": "c006a60e042ba000"
+   }
+  },
+  {
+   "name": "err_unknown_type",
+   "what": "type 0x04 is not defined -> UNKNOWN_TYPE (1)",
+   "request": {
+    "type": 4,
+    "seq": 15,
+    "payload": "",
+    "body": "040f2420",
+    "framed": "c005040f242000"
+   },
+   "response": {
+    "type": 132,
+    "seq": 15,
+    "status": 1,
+    "payload": "01",
+    "body": "840f01192b",
+    "framed": "c006840f01192b00"
+   }
+  },
+  {
+   "name": "err_malformed",
+   "what": "WP_PUT with count 0 -> MALFORMED (2)",
+   "request": {
+    "type": 16,
+    "seq": 16,
+    "payload": "00",
+    "body": "1010008c8c",
+    "framed": "c0031010038c8c00"
+   },
+   "response": {
+    "type": 144,
+    "seq": 16,
+    "status": 2,
+    "payload": "02",
+    "body": "9010029497",
+    "framed": "c006901002949700"
+   }
+  },
+  {
+   "name": "err_bad_param",
+   "what": "WP_PUT with latitude 91 degrees -> BAD_PARAM (3)",
+   "request": {
+    "type": 16,
+    "seq": 17,
+    "payload": "0109000000807f3d36002d310100800000000003426164",
+    "body": "10110109000000807f3d36002d310100800000000003426164b10a",
+    "framed": "c00510110109010105807f3d36042d310102800101010703426164b10a00"
+   },
+   "response": {
+    "type": 144,
+    "seq": 17,
+    "status": 3,
+    "payload": "03",
+    "body": "90110384b4",
+    "framed": "c00690110384b400"
+   }
+  },
+  {
+   "name": "hello_populated",
+   "what": "HELLO after the steps above: 2 waypoints, 1 route, store_rev counts the changes",
+   "request": {
+    "type": 1,
+    "seq": 18,
+    "payload": "0107766563746f7273",
+    "body": "01120107766563746f727323bb",
+    "framed": "c00e01120107766563746f727323bb00"
+   },
+   "response": {
+    "type": 129,
+    "seq": 18,
+    "status": 0,
+    "payload": "0001f0005f00000080001000e8030200010003000000396f0200a0a1a2a3a4a5a6a70373696d0474657374",
+    "body": "81120001f0005f00000080001000e8030200010003000000396f0200a0a1a2a3a4a5a6a70373696d0474657374716a",
+    "framed": "c00381120301f0025f01010280021004e8030202010203010104396f0214a0a1a2a3a4a5a6a70373696d0474657374716a00"
+   },
+   "decoded": {
+    "ver": 1,
+    "max_frame": 240,
+    "features": 95,
+    "max_wp": 128,
+    "max_rt": 16,
+    "max_pts": 1000,
+    "wp_count": 2,
+    "rt_count": 1,
+    "store_rev": 3,
+    "free_bytes": 159545,
+    "device_id": "a0a1a2a3a4a5a6a7",
+    "model": "sim",
+    "fw": "test"
+   }
+  },
+  {
+   "name": "err_full",
+   "what": "WP_PUT of a waypoint when the 128 waypoint store is full -> FULL (6); the store was filled with ids 1000.. first",
+   "request": {
+    "type": 16,
+    "seq": 19,
+    "payload": "018813000000e1f50500e1f505008000000000056578747261",
+    "body": "1013018813000000e1f50500e1f50500800000000005657874726150c5",
+    "framed": "c0061013018813010104e1f50504e1f50502800101010905657874726150c500"
+   },
+   "response": {
+    "type": 144,
+    "seq": 19,
+    "status": 6,
+    "payload": "06",
+    "body": "9013064382",
+    "framed": "c006901306438200"
+   }
+  }
+ ]
+}

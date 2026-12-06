@@ -1,8 +1,10 @@
 # NavLink: sending waypoints and routes to the T114 (and its ESP32 sibling)
 
-Status: design, protocol version 1, not implemented in the firmware yet. The reference codec
-(`tools/navlink/navlink.py`) and its tests (`python tools/test/navlink_test.py`) exist; every byte
-example below was produced by that codec.
+Status: **NavLink v1 is implemented and frozen as of firmware 0.10.0** (protocol version 1, section 5.7). Messages and features
+arrived in 0.4 to 0.7 (version table in section 5.7); 0.8 to 0.10 added device side features only. The reference codec
+(`tools/navlink/navlink.py`) and its tests (`python tools/test/navlink_test.py`) exist; every request byte example below was
+produced by that codec, and the response byte vectors (`docs/navlink-vectors.json`, section 5.6a) by the firmware's own code.
+Sections 1 to 3 and 11 keep the design wording of the first version of this document. Proposed, not implemented: `docs/NAVLINK-v1.1-proposal.md`.
 
 ## 1. What we want
 
@@ -314,6 +316,53 @@ nearest leg, seq 7:
 c0 05 31 07 34 12 01 01 02 01 01 03 55 bb 00
 ```
 
+### 5.6a Response byte vectors
+
+`docs/navlink-vectors.json` holds exact bytes, framed (`c0 ... 00`) and unframed (`body` = type, seq, payload, CRC; `payload` =
+status byte + response body), for the responses HELLO (empty and populated), WP_PUT, WP_LIST, RT_BEGIN, RT_POINTS, RT_END, RT_LIST,
+RT_GET, TRK_INFO, TRK_READ, NAV_GOTO, STREAM_SET, NAV_STATE_GET, the unsolicited NAV_STATE, and the errors NOT_FOUND, UNKNOWN_TYPE,
+MALFORMED, BAD_PARAM and FULL, each next to the request that produced it and the fields the reference codec decodes from it.
+A C++ client can replay them with no device: feed the `framed` bytes of a response to the parser and compare the decoded fields.
+
+How they were made: `python tools/test/navlink_vectors.py --write` builds the host simulator (the real `lib/navlink` server and
+`lib/navcore` engine, `NAVLINK_MAX_WP=128`, `NAVLINK_MAX_RT=16`, state limit 159744 bytes like the device), sends the requests in order
+and records every response frame as the C++ encoder wrote it. Without `--write` the script regenerates and compares (needs `zig`);
+`--check` only validates the committed file (CRC, COBS, layouts; no compiler), and `navlink_test.py` runs that check. The vectors were
+**not captured from a physical device**; the simulator differs from a T114 in `device_id`, `model` (`sim`), `fw` (`test`), `free_bytes`,
+the track log size (`capacity` 1020 against 8160) and the virtual clock. A real HELLO and WP_LIST from a 0.10.0 board agree with the layout
+(`features` 0x5F, `max_frame` 240, 128 / 16 / 1000). Not covered: BUSY (needs two channels), a response split over several
+notifications, EVENT frames.
+
+### 5.7 Version table and freeze
+
+**NavLink v1 is frozen as of firmware 0.10.0.** `ver` stays 1. What may change from here, and only by adding:
+
+- new message types (unused ids; a device answers `UNKNOWN_TYPE` to an id it does not know, so a client must check `features`);
+- new `features` bits (bits 8 to 31 are free; bits 5 and 7 are reserved, see the table);
+- new event codes (11 and up), config keys (8 and up), status codes (12 and up), `STREAM_SET` mask bits;
+- fields **appended** to the end of a response body, a request payload, or the nav state record. Receivers ignore trailing bytes
+  they do not know (the rule in 5.3, which therefore holds for clients too: a client must not reject a HELLO or NAV_STATE longer than it expects).
+
+Never: reuse or renumber a type, status, feature bit, event code or config key; change the layout or meaning of an existing field; insert
+a field before the end; add a field inside a record that sits in an array without a length prefix (waypoint, route point, route entry,
+track point, config pair): those need a new message type or a feature bit. An incompatible change is `ver` 2 and a new HELLO.
+
+What 0.4 to 0.10 contain (checked against the code of each release: the `Server::handle` switch of 0.4 `0b1e367`, 0.5 `fa73755`, 0.6 `a1ce5c3`,
+0.7 `938376d`, 0.8 `b06b09e` and the tags 0.9, 0.10; 0.4 and 0.5 have no git tag, the commit is named in brackets):
+
+| First firmware | Messages and features |
+|---|---|
+| 0.4 (`0b1e367`) | HELLO, PING, STREAM_SET; WP_PUT, WP_DEL, WP_LIST; NAV_GOTO, NAV_CTRL (ops 0 to 2; 3 to 5 answered `BAD_STATE`), NAV_STATE_GET; NAV_STATE, EVENT (codes 1 to 10); CFG_SET, CFG_GET (keys 1 to 7). Feature bits 0 waypoints, 2 navigation, 3 events, 6 config. Route types answered `UNKNOWN_TYPE`. Flash image version 1 |
+| 0.5 (`fa73755`) | RT_BEGIN, RT_POINTS, RT_END, RT_ABORT, RT_DEL, RT_LIST, RT_GET; NAV_ROUTE; NAV_CTRL ops 3 to 6 on routes (6 reverse is new in 0.5). Feature bit 1 routes. Dedicated flash store, image version 2 |
+| 0.6 (`a1ce5c3`) | no NavLink message. LNS Navigation (0x2A68) and LN Control Point (0x2A6B), NMEA RMB / XTE / WPL output. Feature bit 7 is **not** set by any release (LNS Navigation is found through GATT, not HELLO) |
+| 0.7 (`938376d`) | TRK_INFO, TRK_READ, TRK_CLEAR, TRK_SET; feature bit 4 track log. Device made waypoints (ids with bit 31) and event 10 for them: "mark here" |
+| 0.8 | no NavLink message. Go to from the device (last mark, picker) |
+| 0.9 | no NavLink message. Delete a waypoint from the picker (event 10, `store_rev` + 1) |
+| 0.10 | no NavLink message. NMEA WPL / RTE accepted on USB (same store, same event 10) |
+
+Feature bit 5 (compass) is reserved and never set (the T114 has no magnetometer). `HELLO.fw` is the release string (`0.10.0`); gate on
+`features`, use the version only to explain a missing feature. The wire format of every message above is identical in every release that has it.
+
 ## 6. Device side
 
 ### 6.1 Navigation engine
@@ -502,11 +551,11 @@ with BLE and USB as interchangeable transports, and a simulator that speaks the 
   the cheapest "mobile app". iOS Safari has no Web Bluetooth (Bluefy and similar browsers do); a native app via Core Bluetooth
   handles pairing prompts by itself. A Flutter or React Native app can reuse the same codec port.
 - Ports of the codec (JavaScript, Dart, Kotlin) are mechanical: framing is 40 lines, the messages are fixed layouts. The Python test vectors
-  in `tools/test/navlink_test.py` are the conformance suite.
+  in `tools/test/navlink_test.py` and the response vectors in `docs/navlink-vectors.json` (section 5.6a) are the conformance suite.
 
 ## 9. Tests
 
-1. **Codec conformance:** the vectors in section 5.6, CRC check value, COBS known answers (all in `navlink_test.py`).
+1. **Codec conformance:** the vectors in sections 5.6 and 5.6a (`python tools/test/navlink_vectors.py`), CRC check value, COBS known answers (all in `navlink_test.py`).
 2. **Engine on the PC** (`tools/test`): synthetic tracks walked along a route with GPS noise: leg advance, cutting corners, U-turns,
    off-route and recovery, loop and reverse, start at the nearest leg, polar and antimeridian routes; bearing, distance and cross-track
    against an independent geodesic implementation, as the UTM and sun code are checked today.
