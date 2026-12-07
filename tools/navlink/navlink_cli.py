@@ -10,10 +10,11 @@
   navlink_cli.py --usb COM13 routes | route-get ID | route-rm ID | follow ID [--reverse] [--start nearest|first|N]
   navlink_cli.py --usb COM13 next | prev | restart | reverse
   navlink_cli.py --usb COM13 trk-info | trk-get walk.gpx [--waypoints] | trk-clear | trk-on | trk-off
+  navlink_cli.py --usb COM13 export backup.json | import backup.json [--clear] | sync-check [backup.json]
 
 Needs pyserial for USB and bleak for Bluetooth (pip install pyserial bleak).
 """
-import argparse, os, queue, struct, sys, threading, time
+import argparse, json, os, queue, struct, sys, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gpx
@@ -157,17 +158,111 @@ def scan(seconds=6.0, out=print):
 def fmt_wp(w):
     alt = "" if w["alt"] is None else "  %d m" % w["alt"]
     rad = "" if not w["radius"] else "  r=%d m" % w["radius"]
-    return "%10d  %10.6f %11.6f  %s%s%s" % (w["id"], w["lat"], w["lon"], w["name"], alt, rad)
+    sym = "" if not w["symbol"] else "  [%s]" % (n.SYMBOLS[w["symbol"]] if w["symbol"] < len(n.SYMBOLS) else "symbol %d" % w["symbol"])
+    when = "" if not w.get("time") else "  " + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(w["time"]))
+    return "%10d  %10.6f %11.6f  %s%s%s%s%s" % (w["id"], w["lat"], w["lon"], w["name"], alt, rad, sym, when)
 
 
 def all_waypoints(c):
-    out, start = [], 0
-    while True:
-        total, page = n.decode_wp_list(c.request(n.WP_LIST, n.wp_list(start, 0))[1])
-        if not page:
-            return out
-        out += page
-        start += len(page)
+    return c.waypoints()   # WP_LIST2 (with time) when the device has it, else WP_LIST
+
+
+EXPORT_FORMAT = "navlink-export-1"
+
+
+def export_store(c, path, out=print):
+    """Writes every waypoint and route (all fields, times when the device has them) to a JSON file: the host side backup."""
+    h = n.decode_hello(c.request(n.HELLO, n.hello("navlink-cli"))[1])
+    wps = c.waypoints()
+    rts = c.routes()
+    doc = dict(format=EXPORT_FORMAT, exported=int(time.time()),
+               device=dict(model=h["model"], fw=h["fw"], device_id=h["device_id"], features=h["features"], store_rev=h["store_rev"],
+                           wp_count=h["wp_count"], rt_count=h["rt_count"]),
+               waypoints=[{k: w[k] for k in ("id", "lat", "lon", "alt", "radius", "symbol", "flags", "name", "time")} for w in wps],
+               routes=[dict(id=e["id"], name=e["name"], flags=e["flags"], corridor=e["corridor"], length_m=e["length_m"],
+                            points=[{k: p[k] for k in ("lat", "lon", "flags", "label")} for p in pts]) for e, pts in rts],
+               digest=dict(wp_digest=n.digest_waypoints(wps), rt_digest=n.digest_routes([(e, pts) for e, pts in rts])))
+    if h["features"] & n.F_STORE_DIGEST:
+        doc["device_digest"] = n.decode_store_digest(c.request(n.STORE_DIGEST, n.store_digest())[1])
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(doc, f, indent=1, ensure_ascii=False)
+        f.write("\n")
+    out("%d waypoint(s), %d route(s) written to %s (store revision %d)" % (len(wps), len(rts), path, h["store_rev"]))
+    if len(wps) != h["wp_count"] or len(rts) != h["rt_count"]:
+        out("warning: HELLO reported %d waypoint(s) and %d route(s); the store changed during the export" % (h["wp_count"], h["rt_count"]))
+        return 1
+    return 0
+
+
+def load_export(path):
+    with open(path, encoding="utf-8") as f:
+        doc = json.load(f)
+    if doc.get("format") != EXPORT_FORMAT:
+        raise ValueError("%s is not a NavLink export" % path)
+    return doc
+
+
+def _route_pairs(doc):
+    return [(dict(id=r["id"], flags=r["flags"], corridor=r["corridor"], npoints=len(r["points"]), name=r["name"]), r["points"]) for r in doc["routes"]]
+
+
+def import_store(c, path, out=print, clear=False):
+    """Puts the waypoints and routes of an export back (same ids, so they replace). Times only reach a device with bit 8."""
+    doc = load_export(path)
+    h = n.decode_hello(c.request(n.HELLO, n.hello("navlink-cli"))[1])
+    v2 = bool(h["features"] & n.F_WP_EXT)
+    if clear:
+        c.request(n.WP_DEL, n.wp_del(everything=True))
+        c.request(n.RT_DEL, n.rt_del(everything=True))
+    have = {w["id"] for w in c.waypoints()}
+    new = sum(1 for w in doc["waypoints"] if w["id"] not in have)
+    if len(have) + new > h["max_wp"]:
+        out("the device has room for %d waypoint(s), the file needs %d more than it holds" % (h["max_wp"], len(have) + new - h["max_wp"]))
+        return 1
+    mk = n.waypoint2 if v2 else n.waypoint
+    recs = []
+    for w in doc["waypoints"]:
+        k = dict(alt=w["alt"], radius_m=w["radius"], symbol=w["symbol"], flags=w["flags"])
+        if v2:
+            k["time"] = w.get("time") or 0
+        recs.append(mk(w["id"], w["lat"], w["lon"], w["name"], **k))
+    c.put_waypoints(recs, v2)
+    for r in doc["routes"]:
+        pts = [n.route_point(p["lat"], p["lon"], p["label"], p["flags"]) for p in r["points"]]
+        c.upload_route(r["id"], r["name"], pts, loop=bool(r["flags"] & 1), corridor_m=r["corridor"])
+    out("restored %d waypoint(s)%s and %d route(s) from %s" % (len(recs), "" if v2 or not any(w.get("time") for w in doc["waypoints"]) else
+                                                              " (this firmware keeps no times)", len(doc["routes"]), path))
+    return 0
+
+
+def sync_check(c, path=None, out=print):
+    """Is the host's copy the same as the device? Compares the device's STORE_DIGEST with the digest of what it lists (and of a file)."""
+    h = n.decode_hello(c.request(n.HELLO, n.hello("navlink-cli"))[1])
+    wps, rts = c.waypoints(), c.routes()
+    listed = (n.digest_waypoints(wps), n.digest_routes(rts))
+    ok = True
+    if h["features"] & n.F_STORE_DIGEST:
+        d = n.decode_store_digest(c.request(n.STORE_DIGEST, n.store_digest())[1])
+        dev = (d["wp_digest"], d["rt_digest"])
+        out("device digest: waypoints %08x, routes %08x (store revision %d, %d waypoint(s), %d route(s))" % (dev + (d["store_rev"], d["wp_count"], d["rt_count"])))
+        if dev != listed:
+            out("the listing does not match the device digest (the store changed while reading?)")
+            ok = False
+    else:
+        out("this firmware has no STORE_DIGEST (feature bit 9): comparing the listing only")
+        dev = listed
+    if path:
+        doc = load_export(path)
+        filed = (n.digest_waypoints(doc["waypoints"]), n.digest_routes(_route_pairs(doc)))
+        same = [name for name, a, b in (("waypoints", filed[0], dev[0]), ("routes", filed[1], dev[1])) if a == b]
+        if len(same) == 2:
+            out("%s matches the device" % path)
+        else:
+            out("%s differs from the device: %s" % (path, ", ".join(x for x in ("waypoints", "routes") if x not in same)))
+            ok = False
+    elif ok:
+        out("in sync")
+    return 0 if ok else 1
 
 
 def fmt_state(s):
@@ -194,10 +289,15 @@ def put_gpx(c, path, out=print, tracks=False, corridor=0, tolerance=10.0):
     data = gpx.parse_gpx(path)
     hello = n.decode_hello(c.request(n.HELLO, n.hello("navlink-cli"))[1])
     base = os.path.basename(path)
+    v2 = bool(hello["features"] & n.F_WP_EXT)   # WP_PUT2 carries the GPX <time>
     recs = []
     for i, p in enumerate(data["waypoints"]):
         name = p["name"] or "WP%d" % (i + 1)
-        recs.append(n.waypoint(gpx.stable_id(base, "wpt", i), p["lat"], p["lon"], name, alt=None if p["ele"] is None else round(p["ele"]), symbol=0))
+        k = dict(alt=None if p["ele"] is None else round(p["ele"]), symbol=gpx.symbol_for(p["sym"]))
+        if v2:
+            recs.append(n.waypoint2(gpx.stable_id(base, "wpt", i), p["lat"], p["lon"], name, time=p["time"] or 0, **k))
+        else:
+            recs.append(n.waypoint(gpx.stable_id(base, "wpt", i), p["lat"], p["lon"], name, **k))
     room = max(0, hello["max_wp"] - hello["wp_count"])
     if len(recs) > room:
         out("warning: the device holds %d waypoints (%d used), only the first %d of the file will be sent" % (hello["max_wp"], hello["wp_count"], room))
@@ -213,7 +313,7 @@ def put_gpx(c, path, out=print, tracks=False, corridor=0, tolerance=10.0):
         batches.append(cur)
     sent = 0
     for batch in batches:
-        c.request(n.WP_PUT, n.wp_put(batch))
+        c.request(n.WP_PUT2 if v2 else n.WP_PUT, n.wp_put(batch))
         sent += len(batch)
     out("sent %d waypoint(s) from %s" % (sent, base))
 
@@ -298,6 +398,13 @@ def run(c, argv, out=print):
     sub.add_parser("trk-off")
     cf = sub.add_parser("cfg")
     cf.add_argument("pairs", nargs="*", help="key=value with key in " + ", ".join(n.CFG_KEYS))
+    ex = sub.add_parser("export")
+    ex.add_argument("file", help="JSON file to write (every waypoint and route: the host backup)")
+    im = sub.add_parser("import")
+    im.add_argument("file", help="JSON file written by export")
+    im.add_argument("--clear", action="store_true", help="delete every waypoint and route first (exact restore)")
+    sc = sub.add_parser("sync-check")
+    sc.add_argument("file", nargs="?", help="also compare with an export file")
     w = sub.add_parser("watch")
     w.add_argument("--seconds", type=float, default=0)
     a = ap.parse_args(argv)
@@ -307,7 +414,7 @@ def run(c, argv, out=print):
         out("%s firmware %s, protocol %d, frame %d bytes, device %s" % (h["model"], h["fw"], h["ver"], h["max_frame"], h["device_id"]))
         out("waypoints %d of %d, routes %d of %d (up to %d points), store revision %d, free about %d bytes" % (
             h["wp_count"], h["max_wp"], h["rt_count"], h["max_rt"], h["max_pts"], h["store_rev"], h["free_bytes"]))
-        feats = [name for bit, name in enumerate(["waypoints", "routes", "navigation", "events", "track log", "compass", "config", "LNS navigation"]) if h["features"] >> bit & 1]
+        feats = [name for bit, name in enumerate(n.FEATURE_NAMES) if h["features"] >> bit & 1]
         out("features: " + ", ".join(feats))
     elif a.cmd == "ping":
         t0 = time.time()
@@ -406,6 +513,12 @@ def run(c, argv, out=print):
         names = {v: k for k, v in n.CFG_KEYS.items()}
         for k, v in sorted(n.decode_cfg(c.request(n.CFG_GET, n.cfg_get())[1]).items()):
             out("%-10s %d" % (names[k], v))
+    elif a.cmd == "export":
+        return export_store(c, a.file, out)
+    elif a.cmd == "import":
+        return import_store(c, a.file, out, a.clear)
+    elif a.cmd == "sync-check":
+        return sync_check(c, a.file, out)
     elif a.cmd == "watch":
         c.request(n.STREAM_SET, n.stream_set(3))
         end = time.time() + a.seconds if a.seconds else None

@@ -155,9 +155,15 @@ void NavApp::nmeaDone(navlink::NmeaIn::Kind k)
 NavSource::MarkResult NavApp::markHere(char *name, size_t cap)
 {
     if (!_fixMs || millis() - _fixMs > 3000) return MARK_NO_FIX;
+    // Saved before anyone sees it (screen or host): a power cut can no longer let the next boot hand out the same id again.
+    // A failed save undoes the mark (navlink::markAndSave).
     navlink::Waypoint w;
-    if (navlink::markWaypoint(_store, _fixLat, _fixLon, _fixAlt, &w) != navlink::S_OK) return MARK_FULL;
-    _server->localStoreChange();
+    navlink::Status st = navlink::markAndSave(_store, _fixLat, _fixLon, _fixAlt, _fixUnix, persistThunk, nullptr, &w);
+    if (st == navlink::S_INTERNAL) return MARK_SAVE_FAILED;
+    if (st != navlink::S_OK) return MARK_FULL;
+    _pending = false;     // the save carried every earlier change as well
+    _server->takeDirty();
+    _server->announceStoreChange();
     if (name && cap) {
         strncpy(name, w.name, cap - 1);
         name[cap - 1] = 0;
@@ -414,16 +420,18 @@ void NavApp::update(Gnss &gnss, Links &links)
         }
         f.ms = now;
         _engine.update(f);
+        uint32_t unixT = 0;
+        if (g.date.isValid() && g.time.isValid())
+            unixT = navlink::unixTime(g.date.year(), g.date.month(), g.date.day(), g.time.hour(), g.time.minute(), g.time.second());
         if (f.valid) {
             _fixMs = now;
             _fixLat = f.lat;
             _fixLon = f.lon;
             _fixAlt = g.altitude.isValid() ? (int)(g.altitude.meters() + (g.altitude.meters() < 0 ? -0.5 : 0.5)) : -32768;
+            // the time of this fix for "mark here": only a fresh date and time (markWaypoint drops values before 2024)
+            _fixUnix = (g.date.age() < 3000 && g.time.age() < 3000) ? unixT : 0;
         }
         if (_trkOk && g_settings.trackLog) {
-            uint32_t unixT = 0;
-            if (g.date.isValid() && g.time.isValid())
-                unixT = navlink::unixTime(g.date.year(), g.date.month(), g.date.day(), g.time.hour(), g.time.minute(), g.time.second());
             navlink::TrackPoint tp;
             if (_rec.feed(f.valid, f.lat, f.lon, f.speedMs, f.courseValid, f.courseDeg, f.hdop, _fixAlt, unixT, now, tp)) _trk.append(tp);
         }

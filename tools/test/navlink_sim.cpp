@@ -1,5 +1,5 @@
 // Host build of the real NavLink server and navigation engine, driven through stdin / stdout frames.
-// Used by tools/test/navlink_e2e_test.py. Test-only frames (types >= 0x7C) control virtual time and the fix.
+// Used by tools/test/navlink_e2e_test.py. Test-only frames (types 0x79 to 0x7F) control virtual time, the fix, saves and reboots.
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
@@ -63,6 +63,7 @@ static navlink::Caps makeCaps()
     c.maxPts = NAV_MAX_ROUTE_PTS;
     c.features |= navlink::F_ROUTES;
     if (const char *e = getenv("NAVLINK_SIM_CAP")) c.storeCapacity = capacity = (uint32_t)atoi(e);
+    if (getenv("NAVLINK_SIM_V1")) c.features &= ~(navlink::F_WP_EXT | navlink::F_STORE_DIGEST); // answers like a 0.10 device
     for (int i = 0; i < 8; i++) c.deviceId[i] = (uint8_t)(0xA0 + i);
     return c;
 }
@@ -181,6 +182,10 @@ int main()
             fix.courseDeg = crs / 100.0f;
             fix.hdop = r.u8() / 10.0f;
             ack(f.type, f.seq);
+        } else if (f.type == 0x79 && f.len == 4) { // TEST_SET_TIME utc:u32: the virtual GPS clock (date and time)
+            navlink::Reader r(f.payload, f.len);
+            simUnix = r.u32();
+            ack(f.type, f.seq);
         } else if (f.type == 0x7D && f.len == 1) { // TEST_FAIL_SAVE: the next save fails
             failNextSave = f.payload[0] != 0;
             ack(f.type, f.seq);
@@ -192,11 +197,14 @@ int main()
             uint8_t buf[navlink::kMaxEncoded];
             size_t n = navlink::encodeFrame(f.type | 0x80, f.seq, &st, 1, buf, sizeof buf);
             emit(nullptr, 0, buf, n);
-        } else if (f.type == 0x7B) { // TEST_MARK: the mark-here action with the current fix; reply status 0 ok, 1 no fix, 2 full
-            uint8_t st = 0;
+        } else if (f.type == 0x7B) { // TEST_MARK: the mark-here action with the current fix and the virtual UTC, saved at once
+            uint8_t st = 0;          // like the device; reply status 0 ok, 1 no fix, 2 full, 3 save failed (the mark is undone)
             if (!fix.valid) st = 1;
-            else if (navlink::markWaypoint(store, fix.lat, fix.lon, 100) != navlink::S_OK) st = 2;
-            else server.localStoreChange();
+            else {
+                navlink::Status s = navlink::markAndSave(store, fix.lat, fix.lon, 100, simUnix, persistNow, nullptr);
+                if (s == navlink::S_OK) { server.takeDirty(); server.announceStoreChange(); }
+                else st = s == navlink::S_INTERNAL ? 3 : 2;
+            }
             if (server.takeDirty()) persistNow(nullptr);
             uint8_t buf[navlink::kMaxEncoded];
             size_t n = navlink::encodeFrame(f.type | 0x80, f.seq, &st, 1, buf, sizeof buf);

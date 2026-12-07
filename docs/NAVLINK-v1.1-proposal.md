@@ -1,6 +1,13 @@
 # NavLink v1.1 proposal
 
-Status: **PROPOSAL, not implemented.** Nothing here is in any firmware (0.10.0 is the last release). It builds on the frozen v1 of
+Status: **implemented in firmware 0.11.0** (NavLink v1.1): A (time, symbol table), B.2 (mark sequence) and B.3 Option 1
+(`STORE_DIGEST`). Not taken: Option 2 (`CHANGES`), the `description` field (question 3), feature bit 7 (question 6, left alone).
+`docs/NAVLINK.md` is the reference for what 0.11 does; it differs from this text in a few settled points: the digest request is empty
+(both) or `which:u8`; the image sections are `tag:u8, len:u16, body` (so an unknown one can be skipped); a wp2 record is at most
+48 bytes; a mark is saved before it is shown (B.1's 2 s window is gone for marks); a v1 `WP_PUT` keeps the stored time and a
+`WP_PUT2` stores the host's time, 0 included. The text below is the proposal as written before the implementation.
+
+Original status: **PROPOSAL, not implemented.** Nothing here is in any firmware (0.10.0 is the last release). It builds on the frozen v1 of
 `docs/NAVLINK.md` (section 5.7): v1 clients and v1 firmware keep working, every addition is a new message type or feature bit, `ver` stays 1.
 Origin: the Deck Atlas study (report 063, section A5 and 8.2) asked for waypoint time and symbols, never reused mark ids, and a way to
 sync changes. Sizes are estimates from reading `lib/navlink/navlink.*` and `src/flashstore.cpp`, not measurements.

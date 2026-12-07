@@ -13,6 +13,7 @@ MAX_PAYLOAD = 236          # bytes between seq and crc in one frame (max_frame 2
 # ---- message types (host -> device; the response is type | 0x80) ----
 HELLO, PING, STREAM_SET = 0x01, 0x02, 0x03
 WP_PUT, WP_DEL, WP_LIST = 0x10, 0x11, 0x12
+WP_PUT2, WP_LIST2, STORE_DIGEST = 0x13, 0x14, 0x15        # v1.1 (feature bits 8 and 9)
 RT_BEGIN, RT_POINTS, RT_END, RT_ABORT, RT_DEL, RT_LIST, RT_GET = 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26
 NAV_GOTO, NAV_ROUTE, NAV_CTRL, NAV_STATE_GET = 0x30, 0x31, 0x32, 0x33
 CFG_SET, CFG_GET = 0x50, 0x51
@@ -21,6 +22,16 @@ TRK_INFO, TRK_READ, TRK_CLEAR, TRK_SET = 0x60, 0x61, 0x62, 0x63
 NAV_STATE, EVENT = 0x40, 0x41
 
 S_OK, S_UNKNOWN_TYPE, S_MALFORMED, S_BAD_PARAM, S_NOT_FOUND, S_EXISTS, S_FULL, S_BUSY, S_NOT_PERMITTED, S_BAD_STATE, S_CRC_MISMATCH, S_INTERNAL = range(12)
+# features bits (HELLO)
+F_WAYPOINTS, F_ROUTES, F_NAV, F_EVENTS, F_TRACKLOG, F_COMPASS, F_CONFIG, F_LNS_NAV = (1 << i for i in range(8))
+F_WP_EXT, F_STORE_DIGEST = 1 << 8, 1 << 9                  # v1.1: WP_PUT2 / WP_LIST2, STORE_DIGEST
+FEATURE_NAMES = ["waypoints", "routes", "navigation", "events", "track log", "compass", "config", "LNS navigation",
+                 "waypoint time (v1.1)", "store digest (v1.1)"]
+
+# registered waypoint symbols (docs/NAVLINK.md 5.4): 16 to 127 reserved, 128 to 255 private to a host
+SYMBOLS = ["generic", "flag", "home", "camp", "parking", "water", "food", "fuel", "summit", "viewpoint", "danger", "information",
+           "first aid", "harbour", "trailhead", "shelter"]
+
 STATUS = {0: "OK", 1: "UNKNOWN_TYPE", 2: "MALFORMED", 3: "BAD_PARAM", 4: "NOT_FOUND", 5: "EXISTS", 6: "FULL",
           7: "BUSY", 8: "NOT_PERMITTED", 9: "BAD_STATE", 10: "CRC_MISMATCH", 11: "INTERNAL"}
 
@@ -141,9 +152,29 @@ def string(s: str, limit: int) -> bytes:
 ALT_UNKNOWN = -32768
 
 
-def waypoint(wid: int, lat: float, lon: float, name: str, alt=None, radius_m: int = 0, symbol: int = 0, hidden=False) -> bytes:
-    return (struct.pack("<Iii", wid, deg(lat), deg(lon)) + struct.pack("<hHBB", ALT_UNKNOWN if alt is None else int(alt), radius_m, symbol, 1 if hidden else 0)
+def waypoint(wid: int, lat: float, lon: float, name: str, alt=None, radius_m: int = 0, symbol: int = 0, hidden=False, flags=None) -> bytes:
+    """v1 waypoint record. flags (raw u8) overrides hidden when given."""
+    fl = (1 if hidden else 0) if flags is None else flags
+    return (struct.pack("<Iii", wid, deg(lat), deg(lon)) + struct.pack("<hHBB", ALT_UNKNOWN if alt is None else int(alt), radius_m, symbol, fl)
             + string(name, 24))
+
+
+def waypoint2_body(wid: int, lat: float, lon: float, name: str, alt=None, radius_m: int = 0, symbol: int = 0, hidden=False, flags=None,
+                   time: int = 0) -> bytes:
+    """v1.1 wp2 body: the v1 record followed by time:u32 (UTC seconds since 1970, 0 = unknown)."""
+    return waypoint(wid, lat, lon, name, alt, radius_m, symbol, hidden, flags) + struct.pack("<I", time)
+
+
+def waypoint2(wid: int, lat: float, lon: float, name: str, alt=None, radius_m: int = 0, symbol: int = 0, hidden=False, flags=None,
+              time: int = 0) -> bytes:
+    """v1.1 wp2 record: len:u8 + body (WP_PUT2, WP_LIST2)."""
+    body = waypoint2_body(wid, lat, lon, name, alt, radius_m, symbol, hidden, flags, time)
+    return bytes([len(body)]) + body
+
+
+def waypoint2_from(d: dict) -> bytes:
+    """wp2 body of a decoded waypoint (the bytes the device hashes for STORE_DIGEST)."""
+    return waypoint2_body(d["id"], d["lat"], d["lon"], d["name"], d["alt"], d["radius"], d["symbol"], flags=d["flags"], time=d.get("time") or 0)
 
 
 def route_point(lat: float, lon: float, label: str = "", flags: int = 0) -> bytes:
@@ -157,6 +188,15 @@ def hello(client: str = "navlink-ref") -> bytes:
 
 def wp_put(waypoints) -> bytes:
     return bytes([len(waypoints)]) + b"".join(waypoints)
+
+
+def wp_put2(records) -> bytes:  # records made by waypoint2()
+    return bytes([len(records)]) + b"".join(records)
+
+
+def store_digest(which=None) -> bytes:
+    """which: None = both (empty request), else bit 0 waypoints, bit 1 routes."""
+    return b"" if which is None else bytes([which])
 
 
 def rt_begin(rid: int, name: str, npoints: int, length_m: int = 0, loop=False, corridor_m: int = 0) -> bytes:
@@ -253,9 +293,47 @@ def decode_wp_list(b: bytes):
     return total, [decode_waypoint(r) for _ in range(count)]
 
 
+def decode_waypoint2(r: Reader) -> dict:
+    """wp2: len:u8 + body; the fields this codec knows are read, anything after them is skipped."""
+    n = r.take("B")
+    if n > r.left():
+        raise ValueError("wp2 record passes the end")
+    sub = Reader(r.b[r.i:r.i + n])
+    r.i += n
+    d = decode_waypoint(sub)
+    d["time"] = sub.take("I")
+    return d
+
+
+def decode_wp_list2(b: bytes):
+    r = Reader(b)
+    total, count = r.take("H"), r.take("B")
+    return total, [decode_waypoint2(r) for _ in range(count)]
+
+
+def decode_store_digest(b: bytes) -> dict:
+    rev, wpc, rtc, wpd, rtd = struct.unpack_from("<IHHII", b)
+    return dict(store_rev=rev, wp_count=wpc, rt_count=rtc, wp_digest=wpd, rt_digest=rtd)
+
+
+def digest_waypoints(waypoints) -> int:
+    """STORE_DIGEST waypoint value from decoded waypoints (WP_LIST2): sum of crc32(wp2 body), mod 2^32."""
+    return sum(zlib.crc32(waypoint2_from(w)) for w in waypoints) & 0xFFFFFFFF
+
+
+def digest_routes(routes) -> int:
+    """STORE_DIGEST route value. routes: list of (entry from RT_LIST, [points from RT_GET])."""
+    total = 0
+    for e, pts in routes:
+        rec = struct.pack("<IBHH", e["id"], e["flags"], e["corridor"], e["npoints"]) + string(e["name"], 24)
+        rec += b"".join(route_point(p["lat"], p["lon"], p["label"], p["flags"]) for p in pts)
+        total += zlib.crc32(rec)
+    return total & 0xFFFFFFFF
+
+
 def decode_route_entry(r: Reader) -> dict:
     rid, flags, corridor, npoints, length = r.take("I"), r.take("B"), r.take("H"), r.take("H"), r.take("I")
-    return dict(id=rid, loop=bool(flags & 1), corridor=corridor, npoints=npoints, length_m=length, name=r.str())
+    return dict(id=rid, loop=bool(flags & 1), flags=flags, corridor=corridor, npoints=npoints, length_m=length, name=r.str())
 
 
 def decode_rt_list(b: bytes):
@@ -266,7 +344,7 @@ def decode_rt_list(b: bytes):
 
 def decode_route_point(r: Reader) -> dict:
     lat, lon, flags = r.take("i"), r.take("i"), r.take("B")
-    return dict(lat=lat / 1e7, lon=lon / 1e7, announce=bool(flags & 1), must_reach=bool(flags & 2), label=r.str())
+    return dict(lat=lat / 1e7, lon=lon / 1e7, announce=bool(flags & 1), must_reach=bool(flags & 2), flags=flags, label=r.str())
 
 
 def decode_rt_get(b: bytes):
@@ -342,6 +420,9 @@ def wp_list(start=0, count=0) -> bytes:
     return struct.pack("<HB", start, count)
 
 
+wp_list2 = wp_list  # same request layout
+
+
 def stream_set(mask: int) -> bytes:
     return bytes([mask])
 
@@ -394,6 +475,60 @@ class Client:
                 progress(pos, info["count"])
         return info, [p for p in pts if not p["damaged"]]
 
+    def features(self):
+        """HELLO features of the device: from the last HELLO this client sent, or a HELLO now (which resets STREAM_SET)."""
+        if getattr(self, "_features", None) is None:
+            self._features = decode_hello(self.request(HELLO, hello("navlink-ref"))[1])["features"]
+        return self._features
+
+    def waypoints(self):
+        """Every waypoint; with "time" when the device has feature bit 8 (WP_LIST2), otherwise from WP_LIST (time None)."""
+        v2 = bool(self.features() & F_WP_EXT)
+        out, start = [], 0
+        while True:
+            body = self.request(WP_LIST2 if v2 else WP_LIST, wp_list(start, 0))[1]
+            total, page = (decode_wp_list2 if v2 else decode_wp_list)(body)
+            if not page:
+                break
+            out += page
+            start += len(page)
+        if not v2:
+            for w in out:
+                w["time"] = None
+        return out
+
+    def routes(self):
+        """Every route as (entry, points)."""
+        entries, start = [], 0
+        while True:
+            total, page = decode_rt_list(self.request(RT_LIST, rt_list(start, 0))[1])
+            if not page:
+                break
+            entries += page
+            start += len(page)
+        out = []
+        for e in entries:
+            pts = []
+            while len(pts) < e["npoints"]:
+                _, _, chunk = decode_rt_get(self.request(RT_GET, rt_get(e["id"], len(pts), 0))[1])
+                if not chunk:
+                    break
+                pts += chunk
+            out.append((e, pts))
+        return out
+
+    def put_waypoints(self, records, v2):
+        """records: waypoint2() records when v2, else waypoint() records; sent in as few WP_PUT(2) frames as fit."""
+        batch, size = [], 1
+        for r in records + [None]:
+            if r is None or (batch and size + len(r) > MAX_PAYLOAD):
+                if batch:
+                    self.request(WP_PUT2 if v2 else WP_PUT, wp_put(batch))
+                batch, size = [], 1
+            if r is not None:
+                batch.append(r)
+                size += len(r)
+
     def upload_route(self, rid, name, points, loop=False, corridor_m=0, max_chunk=None):
         """points: list of route_point() records. Returns (length_m, store_rev). Resumes from the device's next_expected."""
         import struct as st
@@ -436,6 +571,8 @@ class Client:
             while time.time() < end:
                 for t, s, p in self._absorb(self.t.read(0.05)):
                     if t == (mtype | 0x80) and s == seq:
+                        if mtype == HELLO and len(p) >= 8 and p[0] == S_OK:
+                            self._features = struct.unpack_from("<I", p, 4)[0]   # remembered for features()
                         if check and p[0] != 0:
                             raise NavLinkError(p[0], mtype)
                         return p[0], p[1:]

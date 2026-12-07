@@ -1,6 +1,7 @@
 """Navigation and NavLink tests (needs zig): python tools/test/run_nav_tests.py
 
-1. nav_test.cpp: engine scenarios, persistence, framing, fuzzing of the real C++ code;
+1. nav_test.cpp: engine scenarios, persistence, framing, fuzzing of the real C++ code; track_test, pick_test;
+   store_test.cpp: NavLink v1.1 records, mark sequence, digest, image sections, 0.10 <-> 0.11 images, power cuts in FlashStore;
 2. geodesy cross-check against an independent implementation (n-vector formulas);
 3. navlink_e2e_test.py: the real device-side protocol code (host build) driven over pipes by the reference client.
 """
@@ -31,6 +32,25 @@ if rc:
     sys.exit(rc)
 pick_test = build("pick_test")
 rc = subprocess.call([pick_test])
+if rc:
+    sys.exit(rc)
+
+# v1.1 store checks: the real FlashStore over a fake flash (tools/test/shim) and the 0.10.0 parser (tools/test/v010, verbatim
+# from the tag; compared with `git show` when git and the tag are available) next to the current code, firmware limits
+v010 = os.path.join(T, "v010")
+try:
+    for f in ("navlink.cpp", "navlink.h"):
+        tagged = subprocess.check_output(["git", "-C", ROOT, "show", "v0.10.0:lib/navlink/" + f], stderr=subprocess.DEVNULL)
+        with open(os.path.join(v010, f), "rb") as fh:
+            assert fh.read() == tagged, "tools/test/v010/%s differs from v0.10.0" % f
+    print("tools/test/v010 matches git tag v0.10.0", flush=True)
+except (OSError, subprocess.CalledProcessError):
+    print("note: git or tag v0.10.0 not available, tools/test/v010 not compared")
+store_exe = os.path.join(out, "store_test" + ext)
+subprocess.check_call(["zig", "c++", "-std=c++17", "-O1", "-Wall", "-Wno-unused-function", "-DNAVLINK_MAX_WP=128", "-DNAVLINK_MAX_RT=16",
+                       "-I", os.path.join(T, "shim"), "-I", os.path.join(ROOT, "src"), "-I", T] + inc +
+                      [os.path.join(T, "store_test.cpp"), os.path.join(ROOT, "src", "flashstore.cpp"), os.path.join(v010, "wrap.cpp")] + libs + ["-o", store_exe])
+rc = subprocess.call([store_exe])
 if rc:
     sys.exit(rc)
 

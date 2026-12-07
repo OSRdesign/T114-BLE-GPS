@@ -60,6 +60,7 @@ private:
     uint32_t _fixMs = 0; // when the last valid fix was seen
     double _fixLat = 0, _fixLon = 0;
     int _fixAlt = 0;
+    uint32_t _fixUnix = 0; // UTC of that fix, 0 = unknown
     uint32_t _guideMs = 0;
 
     navlink::WaypointStore _store;

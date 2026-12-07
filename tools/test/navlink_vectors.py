@@ -1,4 +1,4 @@
-"""NavLink response byte vectors for client developers (no device needed to USE them, a host build to MAKE them).
+"""NavLink v1 and v1.1 response byte vectors for client developers (no device needed to USE them, a host build to MAKE them).
 
   python tools/test/navlink_vectors.py            regenerate and compare with docs/navlink-vectors.json, then check the file
   python tools/test/navlink_vectors.py --write    regenerate docs/navlink-vectors.json
@@ -113,7 +113,8 @@ def run():
 
     # 1. empty device
     req("hello_empty", "HELLO on a device with no waypoints, routes or track", n.HELLO, n.hello("vectors"), lambda b: n.decode_hello(b),
-        "device_id, model and fw are simulator values; a real device sends its FICR id, model T114 and fw such as 0.10.0. features 0x5f = waypoints, routes, nav, events, track log, config (bit 7 LNS output and bit 5 compass are not advertised by 0.10.0)")
+        "device_id, model and fw are simulator values; a real device sends its FICR id, model T114 and fw such as 0.11.0. features 0x35f = waypoints, routes, nav, events, track log, config, "
+        "bit 8 waypoint time (WP_PUT2 / WP_LIST2) and bit 9 STORE_DIGEST (0.10.0 sends 0x5f; bit 7 LNS output and bit 5 compass are not advertised)")
 
     # 2. waypoints: a host waypoint and a device mark, UTF-8 name
     wps = [n.waypoint(7, 48.8584, 2.2945, "Tour Eiffel", alt=35, radius_m=30), n.waypoint(0x80000001, 48.8606, 2.3376, "Café Mark", symbol=3)]
@@ -174,17 +175,40 @@ def run():
     one = n.wp_put([n.waypoint(5000, 10.0, 10.0, "extra")])
     resp, _ = sim.call(n.WP_PUT, seq[0], one)
     V.append(entry("err_full", "WP_PUT of a waypoint when the 128 waypoint store is full -> FULL (6); the store was filled with ids 1000.. first", n.frame(n.WP_PUT, seq[0], one), resp))
+
+    # 8. v1.1 (firmware 0.11, feature bits 8 and 9): waypoint time, STORE_DIGEST. The store is emptied first (route 0x1234 stays).
+    req("wp_del_all", "WP_DEL mode 1 (all)", n.WP_DEL, n.wp_del(everything=True), record=False)
+    T0 = 1767225600  # 2026-01-01 00:00 UTC
+    w2 = [n.waypoint2(7, 48.8584, 2.2945, "Tour Eiffel", alt=35, radius_m=30, symbol=1, time=T0),
+          n.waypoint2(0x80000001, 48.8606, 2.3376, "Café Mark", symbol=15)]
+    req("wp_put2_two", "WP_PUT2 of two wp2 records: id 7 with time 2026-01-01 00:00 UTC and symbol 1 (flag), a device style id with time 0 (unknown) and symbol 15 (shelter)",
+        n.WP_PUT2, n.wp_put2(w2), lambda b: dict(stored=b[0]))
+    req("wp_list2", "WP_LIST2 start 0, max 0: wp2 records (len, v1 record, time)", n.WP_LIST2, n.wp_list2(0, 0), lambda b: dict(zip(("total", "waypoints"), n.decode_wp_list2(b))))
+    req("wp_list2_page", "WP_LIST2 start 1, max 1", n.WP_LIST2, n.wp_list2(1, 1), lambda b: dict(zip(("total", "waypoints"), n.decode_wp_list2(b))))
+    req("wp_list_after_put2", "v1 WP_LIST of the same store: the v1 layout, no time", n.WP_LIST, n.wp_list(0, 0), lambda b: dict(zip(("total", "waypoints"), n.decode_wp_list(b))))
+    req("wp_put_keeps_time", "v1 WP_PUT on id 7 (moved, renamed): a v1 record has no time, the stored time is kept", n.WP_PUT,
+        n.wp_put([n.waypoint(7, 48.8583, 2.2944, "Eiffel", alt=35, radius_m=30, symbol=1)]))
+    req("wp_list2_after_put", "WP_LIST2 after that v1 WP_PUT: id 7 still has its time", n.WP_LIST2, n.wp_list2(0, 0), lambda b: dict(zip(("total", "waypoints"), n.decode_wp_list2(b))))
+    dec = lambda b: n.decode_store_digest(b)
+    req("store_digest", "STORE_DIGEST with an empty request (waypoints and routes)", n.STORE_DIGEST, n.store_digest(), dec,
+        "wp_digest = sum mod 2^32 of zlib crc32 of each wp2 body (time included); rt_digest = the same over each route header (id, flags, corridor, npoints, name) followed by its points as RT_GET sends them")
+    req("store_digest_wp", "STORE_DIGEST which 1 (waypoints only; rt_digest 0)", n.STORE_DIGEST, n.store_digest(1), dec)
+    req("store_digest_rt", "STORE_DIGEST which 2 (routes only; wp_digest 0)", n.STORE_DIGEST, n.store_digest(2), dec)
+    short = bytearray(n.waypoint2(9, 1.0, 1.0, "Short", time=T0))
+    short[0] -= 4
+    req("err_wp_put2_short", "WP_PUT2 with a wp2 len that ends before the time -> MALFORMED (2)", n.WP_PUT2, bytes([1]) + bytes(short))
+    req("err_digest_bad_param", "STORE_DIGEST which 4 (undefined bit) -> BAD_PARAM (3)", n.STORE_DIGEST, n.store_digest(4))
     sim.close()
     return V
 
 
 def document(V):
     return {
-        "about": "NavLink v1 byte vectors (docs/NAVLINK.md section 5.6a). All integers little endian. framed = 0xC0 + COBS(body) + 0x00; "
+        "about": "NavLink v1 and v1.1 byte vectors (docs/NAVLINK.md section 5.6a; v1.1 entries from wp_put2_two on). All integers little endian. framed = 0xC0 + COBS(body) + 0x00; "
                  "body = type, seq, payload, crc16 (low byte first); payload of a response = status byte + body. Responses are device output, requests are what produced them.",
         "produced_by": "tools/test/navlink_vectors.py: the real C++ server (lib/navlink, built with NAVLINK_MAX_WP=128, NAVLINK_MAX_RT=16, state limit 159744) driven by the requests in order through tools/test/navlink_sim.cpp; "
                        "decoded fields come from the independent Python reference codec. Not captured from a physical device. Entries depend on the ones before them (order matters).",
-        "firmware": "0.10.0 (v1 frozen)",
+        "firmware": "0.11.0 (v1 frozen, v1.1 additions)",
         "simulator_values": "device_id a0a1a2a3a4a5a6a7, model sim, fw test; free_bytes follows from the 159744 byte limit; times use a virtual clock starting at 1700000000",
         "vectors": V,
     }
@@ -221,8 +245,26 @@ def check_file(doc):
     st = n.decode_nav_state(bytes.fromhex(by["nav_state_event"]["response"]["payload"]))
     assert st["active"] and st["mode"] == "goto" and st["gps_ok"]
     assert len(b("nav_state_get")) == 40
-    for name, status in (("err_not_found", 4), ("err_unknown_type", 1), ("err_malformed", 2), ("err_bad_param", 3), ("err_full", 6)):
+    for name, status in (("err_not_found", 4), ("err_unknown_type", 1), ("err_malformed", 2), ("err_bad_param", 3), ("err_full", 6),
+                         ("err_wp_put2_short", 2), ("err_digest_bad_param", 3)):
         assert by[name]["response"]["status"] == status and by[name]["response"]["payload"] == "%02x" % status, name
+    # v1.1
+    assert h["features"] == 0x35F
+    total, w2 = n.decode_wp_list2(b("wp_list2"))
+    assert total == 2 and w2[0]["time"] == 1767225600 and w2[0]["symbol"] == 1 and w2[1]["time"] == 0 and w2[1]["symbol"] == 15
+    assert n.decode_wp_list2(b("wp_list2_page"))[1][0]["id"] == 0x80000001
+    total, w1 = n.decode_wp_list(b("wp_list_after_put2"))
+    assert [{k: v for k, v in w.items() if k != "time"} for w in w2] == w1
+    w2b = n.decode_wp_list2(b("wp_list2_after_put"))[1]
+    assert w2b[0]["name"] == "Eiffel" and w2b[0]["time"] == 1767225600
+    # the digests recomputed by the reference codec from the listings in this file
+    d = n.decode_store_digest(b("store_digest"))
+    _, rl = n.decode_rt_list(b("rt_list"))
+    _, _, rp = n.decode_rt_get(b("rt_get"))
+    assert d["wp_count"] == 2 and d["rt_count"] == 1
+    assert d["wp_digest"] == n.digest_waypoints(w2b) and d["rt_digest"] == n.digest_routes([(rl[0], rp)])
+    assert n.decode_store_digest(b("store_digest_wp"))["rt_digest"] == 0 and n.decode_store_digest(b("store_digest_wp"))["wp_digest"] == d["wp_digest"]
+    assert n.decode_store_digest(b("store_digest_rt"))["wp_digest"] == 0 and n.decode_store_digest(b("store_digest_rt"))["rt_digest"] == d["rt_digest"]
 
 
 def main():

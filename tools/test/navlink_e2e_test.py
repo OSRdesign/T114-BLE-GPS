@@ -323,14 +323,17 @@ def track_section(c):
     advance(c, 1000)
     assert mark()[0] == 0 and mark()[0] == 0
     total, lst = n.decode_wp_list(c.request(n.WP_LIST, n.wp_list())[1])
-    assert total == 2 and [w["id"] for w in lst] == [0x80000001, 0x80000002] and [w["name"] for w in lst] == ["Mark 1", "Mark 2"], lst
+    # since 0.11 the numbers continue from the device's mark sequence (earlier sections, the fuzzing included, may have used some)
+    m0 = lst[0]["id"] & 0x7FFFFFFF
+    assert total == 2 and m0 >= 1 and [w["id"] for w in lst] == [0x80000000 | m0, 0x80000000 | (m0 + 1)], lst
+    assert [w["name"] for w in lst] == ["Mark %d" % m0, "Mark %d" % (m0 + 1)], lst
     assert abs(lst[0]["lat"] - 47.123456) < 1e-6 and abs(lst[0]["lon"] - 3.654321) < 1e-6 and lst[0]["alt"] == 100
-    c.request(n.WP_DEL, n.wp_del(ids=[0x80000001]))
+    c.request(n.WP_DEL, n.wp_del(ids=[0x80000000 | m0]))
     c.events.clear()
     mark()
     advance(c, 200)
     names = [w["name"] for w in n.decode_wp_list(c.request(n.WP_LIST, n.wp_list())[1])[1]]
-    assert names == ["Mark 2", "Mark 3"], names                          # numbers are not reused while a later one exists
+    assert names == ["Mark %d" % (m0 + 1), "Mark %d" % (m0 + 2)], names  # numbers are not reused
     ev = [e for e in c.events if e["code"] == 10]
     assert ev, "a mark announces a store change"
     for i in range(30):                                                  # fill the store: the mark is refused, nothing breaks
@@ -559,6 +562,252 @@ def nmea_in_section(c, t):
     sync()
     assert n.decode_wp_list(c.request(n.WP_LIST, n.wp_list())[1])[0] == 10
 
+
+def v11_section(c, t):
+    """NavLink v1.1 (firmware 0.11): wp2 records, WP_PUT2 / WP_LIST2, STORE_DIGEST, waypoint time, the mark sequence, CLI backup."""
+    import json, tempfile
+    import nmea_oracle as o
+    mark = lambda: c.request(0x7B, b"", check=False)[0]
+    set_time = lambda u: c.request(0x79, struct.pack("<I", u), check=False)
+    reboot = lambda: c.request(0x7C, b"", check=False)
+    list2 = lambda: n.decode_wp_list2(c.request(n.WP_LIST2, n.wp_list2())[1])
+    rev = lambda: n.decode_hello(c.request(n.HELLO, n.hello("t"))[1])["store_rev"]
+    digest = lambda which=None: n.decode_store_digest(c.request(n.STORE_DIGEST, n.store_digest(which))[1])
+    c.request(n.WP_DEL, n.wp_del(everything=True))
+    c.request(n.RT_DEL, n.rt_del(everything=True))
+    h = n.decode_hello(c.request(n.HELLO, n.hello("t"))[1])
+    assert h["features"] == 0x35F, hex(h["features"])                    # v1 bits 0x5f + bit 8 waypoint time + bit 9 digest
+
+    # ---- WP_PUT2 / WP_LIST2 ----
+    T0 = 1767225600                                                     # 2026-01-01 00:00 UTC
+    recs = [n.waypoint2(1, 47.0, 7.0, "Un", time=T0), n.waypoint2(2, 47.1, 7.1, "Deux", symbol=8),
+            n.waypoint2(3, 47.2, 7.2, "x" * 24, time=T0 + 5, symbol=200)]
+    assert len(recs[2]) == 48
+    assert c.request(n.WP_PUT2, n.wp_put2(recs))[1] == b"\x03"
+    total, lst = list2()
+    assert total == 3 and [w["time"] for w in lst] == [T0, 0, T0 + 5] and lst[1]["symbol"] == 8 and lst[2]["symbol"] == 200, lst
+    assert lst[2]["name"] == "x" * 24 and abs(lst[0]["lat"] - 47.0) < 1e-7
+    total1, lst1 = n.decode_wp_list(c.request(n.WP_LIST, n.wp_list())[1])  # v1 WP_LIST is unchanged: the same records, no time
+    assert total1 == 3 and [{k: v for k, v in w.items() if k != "time"} for w in lst] == lst1
+    raw1 = c.request(n.WP_LIST, n.wp_list())[1]
+    assert raw1[3:] == b"".join(n.waypoint(w["id"], w["lat"], w["lon"], w["name"], w["alt"], w["radius"], w["symbol"], flags=w["flags"]) for w in lst)
+    raw2 = c.request(n.WP_LIST2, n.wp_list2())[1]
+    assert raw2[3:] == b"".join(n.waypoint2(w["id"], w["lat"], w["lon"], w["name"], w["alt"], w["radius"], w["symbol"], flags=w["flags"],
+                                            time=w["time"]) for w in lst)
+    # v1 WP_PUT keeps the stored time on an existing id, a new id gets 0; WP_PUT2 stores the host's value, 0 included
+    c.request(n.WP_PUT, n.wp_put([n.waypoint(1, 47.05, 7.05, "Un bis"), n.waypoint(4, 47.4, 7.4, "Quatre")]))
+    by = {w["id"]: w for w in list2()[1]}
+    assert by[1]["time"] == T0 and by[1]["name"] == "Un bis" and by[4]["time"] == 0
+    c.request(n.WP_PUT2, n.wp_put2([n.waypoint2(1, 47.05, 7.05, "Un bis", time=0), n.waypoint2(4, 47.4, 7.4, "Quatre", time=T0 + 9)]))
+    by = {w["id"]: w for w in list2()[1]}
+    assert by[1]["time"] == 0 and by[4]["time"] == T0 + 9
+    # a longer body (fields of a later version) is skipped; the record after it is read from the right place
+    ext = n.waypoint2_body(5, 47.5, 7.5, "Cinq", time=T0 + 1) + b"\xaa\xbb\xcc"
+    assert c.request(n.WP_PUT2, bytes([2]) + bytes([len(ext)]) + ext + n.waypoint2(6, 47.6, 7.6, "Six", time=T0 + 2))[1] == b"\x02"
+    by = {w["id"]: w for w in list2()[1]}
+    assert by[5]["time"] == T0 + 1 and by[5]["name"] == "Cinq" and by[6]["time"] == T0 + 2
+    # errors: nothing is stored from a frame with one bad record
+    before = list2()
+    good = n.waypoint2(50, 1, 1, "ok", time=T0)
+    short = bytearray(n.waypoint2(51, 1, 1, "short", time=T0))
+    short[0] -= 4                                                        # the body ends before the time
+    expect(n.S_MALFORMED, c, n.WP_PUT2, b"\x00")
+    expect(n.S_MALFORMED, c, n.WP_PUT2, bytes([2]) + good + bytes(short))
+    expect(n.S_MALFORMED, c, n.WP_PUT2, bytes([2]) + good + n.waypoint2(52, 1, 1, "cut")[:-1])      # len passes the end
+    expect(n.S_MALFORMED, c, n.WP_PUT2, bytes([3]) + good + good)
+    expect(n.S_BAD_PARAM, c, n.WP_PUT2, n.wp_put2([good, n.waypoint2(53, 91.0, 1, "lat")]))
+    expect(n.S_BAD_PARAM, c, n.WP_PUT2, n.wp_put2([good, n.waypoint2(54, 1, 1, "")]))
+    expect(n.S_MALFORMED, c, n.WP_LIST2, b"\x00")
+    assert list2() == before
+    # paging: every page fits a frame, 4 records of the longest name per frame, all ids once
+    c.request(n.WP_DEL, n.wp_del(everything=True))
+    longs = [n.waypoint2(100 + i, 10 + i / 100.0, 10, ("L%02d" % i) + "z" * 21, time=T0 + i) for i in range(32)]
+    for i in range(0, 32, 4):
+        c.request(n.WP_PUT2, n.wp_put2(longs[i:i + 4]))
+    expect(n.S_FULL, c, n.WP_PUT2, n.wp_put2([n.waypoint2(999, 1, 1, "extra")]))
+    seen, start = [], 0
+    while True:
+        total, page = n.decode_wp_list2(c.request(n.WP_LIST2, n.wp_list2(start, 0))[1])
+        if not page:
+            break
+        assert len(page) == 4, len(page)
+        seen += [(w["id"], w["time"]) for w in page]
+        start += len(page)
+    assert seen == [(100 + i, T0 + i) for i in range(32)]
+    assert n.decode_wp_list2(c.request(n.WP_LIST2, n.wp_list2(30, 1))[1])[1][0]["id"] == 130
+
+    # ---- STORE_DIGEST against the reference codec's own computation ----
+    c.request(n.WP_DEL, n.wp_del(everything=True))
+    assert digest() == dict(store_rev=rev(), wp_count=0, rt_count=0, wp_digest=0, rt_digest=0)
+    c.request(n.WP_PUT2, n.wp_put2(recs))
+    recs_pts, _ = line_points(47.0, 7.0, [0, 150, 400, 900], announce_mid=True)
+    c.upload_route(77, "Digest route", recs_pts, corridor_m=35, loop=True)
+    d = digest()
+    wps, rts = c.waypoints(), c.routes()
+    assert d["wp_digest"] == n.digest_waypoints(wps) != 0 and d["rt_digest"] == n.digest_routes(rts) != 0, d
+    assert d["wp_count"] == 3 and d["rt_count"] == 1 and d["store_rev"] == rev()
+    assert digest(1)["rt_digest"] == 0 and digest(1)["wp_digest"] == d["wp_digest"]
+    assert digest(2)["wp_digest"] == 0 and digest(2)["rt_digest"] == d["rt_digest"]
+    z = digest(0)
+    assert z["wp_digest"] == 0 and z["rt_digest"] == 0 and z["wp_count"] == 3 and z["rt_count"] == 1
+    expect(n.S_BAD_PARAM, c, n.STORE_DIGEST, b"\x08")
+    # the same content in another order gives the same digest; one changed time changes it
+    c.request(n.WP_DEL, n.wp_del(everything=True))
+    c.request(n.WP_PUT2, n.wp_put2(recs[::-1]))
+    assert digest()["wp_digest"] == d["wp_digest"] and [w["id"] for w in c.waypoints()] == [3, 2, 1]
+    c.request(n.WP_PUT2, n.wp_put2([n.waypoint2(2, 47.1, 7.1, "Deux", symbol=8, time=1)]))
+    assert digest()["wp_digest"] != d["wp_digest"]
+    c.request(n.WP_PUT2, n.wp_put2([n.waypoint2(2, 47.1, 7.1, "Deux", symbol=8, time=0)]))
+    assert digest()["wp_digest"] == d["wp_digest"]
+    # times and the digest survive a reboot (the 'T' section)
+    status, _ = reboot()
+    assert status == 0 and digest()["wp_digest"] == d["wp_digest"] and digest()["rt_digest"] == d["rt_digest"]
+    assert [w["time"] for w in c.waypoints()] == [T0 + 5, 0, T0]
+
+    # ---- marks: time from the GPS, numbers never handed out twice ----
+    c.request(n.STREAM_SET, bytes([2]))
+    c.request(n.WP_DEL, n.wp_del(everything=True))
+    set_fix(c, 47.3, 7.3)
+    advance(c, 1000)
+    set_time(1700000000)                                                 # a GPS date before 2024: stored as 0
+    assert mark() == 0
+    set_time(T0 + 100)
+    assert mark() == 0
+    ms = c.waypoints()
+    a = ms[0]["id"] & 0x7FFFFFFF
+    assert [w["id"] for w in ms] == [0x80000000 | a, 0x80000000 | (a + 1)] and [w["time"] for w in ms] == [0, T0 + 100], ms
+    c.request(n.WP_DEL, n.wp_del([0x80000000 | (a + 1)]))                # delete the newest, power cycle: not reused
+    reboot()
+    assert mark() == 0 and c.waypoints()[-1]["id"] == 0x80000000 | (a + 2)
+    c.request(n.WP_DEL, n.wp_del(everything=True))                       # WP_DEL all leaves the sequence alone
+    reboot()
+    assert mark() == 0 and c.waypoints()[-1]["id"] == 0x80000000 | (a + 3)
+    # a failed save undoes the mark: not listed, store_rev unchanged, the number is free again (it was never shown)
+    c.request(n.STREAM_SET, bytes([2]))                                  # the reboot dropped the subscription
+    r0, l0 = rev(), c.waypoints()
+    c.request(n.STREAM_SET, bytes([2]))                                  # HELLO (in rev) resets it too
+    c.pump(0.05)
+    c.events.clear()
+    c.request(0x7D, b"\x01", check=False)
+    assert mark() == 3
+    c.pump(0.05)
+    assert not [e for e in c.events if e["code"] == 10], "a mark that was not saved is not announced"
+    assert c.waypoints() == l0
+    assert mark() == 0
+    c.pump(0.05)
+    assert [e for e in c.events if e["code"] == 10], "a saved mark is announced"
+    assert c.waypoints()[-1]["id"] == 0x80000000 | (a + 4) and rev() == r0 + 1
+    reboot()
+    assert c.waypoints()[-1]["id"] == 0x80000000 | (a + 4)               # saved at once: no 2 s window
+    # a v1 host that puts a bit 31 id raises the sequence
+    c.request(n.WP_PUT, n.wp_put([n.waypoint(0x80000000 | (a + 100), 47.0, 7.0, "Host mark")]))
+    assert mark() == 0 and c.waypoints()[-1]["id"] == 0x80000000 | (a + 101)
+
+    # ---- NMEA WPL: a moved waypoint keeps its time, a new one has 0 ----
+    sent = lambda body: o.py_sentence(body).encode()
+    wpl = lambda lat, lon, name: sent("GPWPL,%s,%s,%s" % (o.py_coord(lat, True), o.py_coord(lon, False), name))
+    c.request(n.WP_DEL, n.wp_del(everything=True))
+    c.request(n.WP_PUT2, n.wp_put2([n.waypoint2(0x1234, 46.0, 6.0, "Lac", time=T0)]))
+    t.write(wpl(46.1, 6.1, "Lac") + wpl(46.2, 6.2, "Neuf"))
+    c.request(n.PING, b"")
+    by = {w["name"]: w for w in c.waypoints()}
+    assert by["Lac"]["id"] == 0x1234 and by["Lac"]["time"] == T0 and abs(by["Lac"]["lat"] - 46.1) < 2e-6 and by["Neuf"]["time"] == 0
+
+    # ---- CLI: GPX symbols and times, export, sync-check, import ----
+    lines = []
+    out = lines.append
+    c.request(n.WP_DEL, n.wp_del(everything=True))
+    c.request(n.RT_DEL, n.rt_del(everything=True))
+    tmp = tempfile.mkdtemp()
+    g = os.path.join(tmp, "syms.gpx")
+    with open(g, "w", encoding="utf-8") as f:
+        f.write('<?xml version="1.0"?><gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1">'
+                '<wpt lat="45.5" lon="6.5"><time>2026-01-01T00:00:10Z</time><name>Refuge</name><sym>Lodge</sym></wpt>'
+                '<wpt lat="45.6" lon="6.6"><name>Col</name><sym>Summit</sym></wpt>'
+                '<wpt lat="45.7" lon="6.7"><name>Autre</name><sym>Whatever</sym></wpt>'
+                '<rte><name>Tour</name><rtept lat="45.5" lon="6.5"/><rtept lat="45.6" lon="6.6"/><rtept lat="45.7" lon="6.7"/></rte></gpx>')
+    assert cli.run(c, ["put-gpx", g], out) == 0
+    by = {w["name"]: w for w in c.waypoints()}
+    assert by["Refuge"]["symbol"] == 15 and by["Refuge"]["time"] == T0 + 10 and by["Col"]["symbol"] == 8 and by["Col"]["time"] == 0
+    assert by["Autre"]["symbol"] == 0
+    lines.clear()
+    cli.run(c, ["ls"], out)
+    assert any("Refuge" in l and "[shelter]" in l and "2026-01-01 00:00 UTC" in l for l in lines), lines
+    lines.clear()
+    cli.run(c, ["hello"], out)
+    assert "waypoint time (v1.1)" in lines[-1] and "store digest (v1.1)" in lines[-1], lines
+    set_time(T0 + 200)
+    assert mark() == 0
+    backup = os.path.join(tmp, "backup.json")
+    lines.clear()
+    assert cli.run(c, ["export", backup], out) == 0 and "4 waypoint(s), 1 route(s) written" in lines[0], lines
+    with open(backup, encoding="utf-8") as f:
+        doc = json.load(f)
+    assert doc["format"] == "navlink-export-1" and len(doc["waypoints"]) == 4 and doc["routes"][0]["name"] == "Tour" and len(doc["routes"][0]["points"]) == 3
+    assert doc["device_digest"]["wp_digest"] == doc["digest"]["wp_digest"] and doc["device_digest"]["rt_digest"] == doc["digest"]["rt_digest"]
+    with open(backup, "rb") as f:
+        assert f.read().count(b"\r") == 0
+    lines.clear()
+    assert cli.run(c, ["sync-check"], out) == 0 and lines[-1] == "in sync", lines
+    assert cli.run(c, ["sync-check", backup], out) == 0 and "matches the device" in lines[-1], lines
+    c.request(n.WP_PUT2, n.wp_put2([n.waypoint2(by["Col"]["id"], 45.6, 6.6, "Col", symbol=8, time=5)]))   # only a time changes
+    lines.clear()
+    assert cli.run(c, ["sync-check", backup], out) == 1 and lines[-1].endswith("differs from the device: waypoints"), lines
+    c.request(n.RT_DEL, n.rt_del(everything=True))
+    lines.clear()
+    assert cli.run(c, ["sync-check", backup], out) == 1 and lines[-1].endswith("waypoints, routes"), lines
+    lines.clear()
+    assert cli.run(c, ["import", backup, "--clear"], out) == 0 and "restored 4 waypoint(s)" in lines[0], lines
+    lines.clear()
+    assert cli.run(c, ["sync-check", backup], out) == 0 and "matches the device" in lines[-1], lines
+    c.request(n.WP_DEL, n.wp_del(everything=True))
+    c.request(n.RT_DEL, n.rt_del(everything=True))
+    print("navlink v1.1 end-to-end checks passed (WP_PUT2 / WP_LIST2, STORE_DIGEST, mark time and sequence, reboots, CLI backup)")
+
+
+def v1_device_section():
+    """The v1.1 client against a device without bits 8 and 9 (what 0.10 answers): fallbacks, export / import for a rollback."""
+    import json, tempfile
+    os.environ["NAVLINK_SIM_V1"] = "1"
+    try:
+        t = PipeTransport(SIM)
+    finally:
+        del os.environ["NAVLINK_SIM_V1"]
+    c = n.Client(t)
+    h = n.decode_hello(c.request(n.HELLO, n.hello("t"))[1])
+    assert h["features"] == 0x5F, hex(h["features"])
+    for tp, pl in ((n.WP_PUT2, n.wp_put2([n.waypoint2(1, 1, 1, "x", time=5)])), (n.WP_LIST2, n.wp_list2()), (n.STORE_DIGEST, b"")):
+        expect(n.S_UNKNOWN_TYPE, c, tp, pl)
+    assert n.decode_wp_list(c.request(n.WP_LIST, n.wp_list())[1]) == (0, [])
+    lines = []
+    out = lines.append
+    tmp = tempfile.mkdtemp()
+    g = os.path.join(tmp, "v1.gpx")
+    with open(g, "w", encoding="utf-8") as f:
+        f.write('<?xml version="1.0"?><gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1">'
+                '<wpt lat="45.5" lon="6.5"><time>2026-01-01T00:00:10Z</time><name>Refuge</name><sym>Lodge</sym></wpt>'
+                '<rte><name>Tour</name><rtept lat="45.5" lon="6.5"/><rtept lat="45.6" lon="6.6"/></rte></gpx>')
+    assert cli.run(c, ["put-gpx", g], out) == 0                         # WP_PUT: the symbol goes, the time cannot
+    w = c.waypoints()
+    assert len(w) == 1 and w[0]["symbol"] == 15 and w[0]["time"] is None
+    set_fix(c, 45.0, 6.0)
+    advance(c, 1000)
+    assert c.request(0x7B, b"", check=False)[0] == 0
+    backup = os.path.join(tmp, "backup.json")
+    assert cli.run(c, ["export", backup], out) == 0
+    with open(backup, encoding="utf-8") as f:
+        doc = json.load(f)
+    assert len(doc["waypoints"]) == 2 and "device_digest" not in doc and all(x["time"] is None for x in doc["waypoints"])
+    lines.clear()
+    assert cli.run(c, ["sync-check", backup], out) == 0 and "no STORE_DIGEST" in lines[0] and "matches the device" in lines[-1], lines
+    c.request(n.WP_DEL, n.wp_del(everything=True))
+    c.request(n.RT_DEL, n.rt_del(everything=True))
+    lines.clear()
+    assert cli.run(c, ["sync-check", backup], out) == 1, lines
+    assert cli.run(c, ["import", backup], out) == 0
+    assert cli.run(c, ["sync-check", backup], out) == 0 and "matches the device" in lines[-1], lines
+    t.close()
+    print("v1.1 client against a v1 device: fallbacks, export, import and sync-check passed")
 
 def main():
     t = Slow(SIM)
@@ -871,6 +1120,8 @@ def main():
 
     track_section(c)
     nmea_in_section(c, t)
+    v11_section(c, t)
+    v1_device_section()
 
     t.close()
     print("navlink end-to-end tests passed (%d fuzz frames)" % (1500 + flipped))

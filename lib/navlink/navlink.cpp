@@ -16,12 +16,18 @@ uint16_t crc16(const uint8_t *d, size_t n, uint16_t crc)
     return crc;
 }
 
+// Reflected polynomial 0xEDB88320, four bits at a time: the same results as the bitwise form, about 4x faster, 64 bytes of table.
+static const uint32_t kCrc32Nibble[16] = {
+    0x00000000u, 0x1DB71064u, 0x3B6E20C8u, 0x26D930ACu, 0x76DC4190u, 0x6B6B51F4u, 0x4DB26158u, 0x5005713Cu,
+    0xEDB88320u, 0xF00F9344u, 0xD6D6A3E8u, 0xCB61B38Cu, 0x9B64C2B0u, 0x86D3D2D4u, 0xA00AE278u, 0xBDBDF21Cu};
+
 uint32_t crc32(const uint8_t *d, size_t n, uint32_t crc)
 {
     uint32_t c = ~crc;
     for (size_t i = 0; i < n; i++) {
         c ^= d[i];
-        for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1)));
+        c = (c >> 4) ^ kCrc32Nibble[c & 15];
+        c = (c >> 4) ^ kCrc32Nibble[c & 15];
     }
     return ~c;
 }
@@ -194,6 +200,34 @@ void writeWaypoint(Writer &w, const Waypoint &wp)
     w.str(wp.name);
 }
 
+Status readWaypoint2(Reader &r, Waypoint &w)
+{
+    uint8_t len = r.u8();
+    if (!r.ok || len > r.left()) { r.ok = false; return S_MALFORMED; }
+    Reader b(r.p + r.i, len);
+    r.i += len; // whatever the body holds beyond the known fields is skipped
+    Status st = readWaypoint(b, w);
+    w.time = b.u32();
+    if (!b.ok) return S_MALFORMED;
+    return st;
+}
+
+void writeWaypoint2Body(Writer &w, const Waypoint &wp)
+{
+    writeWaypoint(w, wp);
+    w.u32(wp.time);
+}
+
+void writeWaypoint2(Writer &w, const Waypoint &wp)
+{
+    uint8_t body[kWp2MaxBytes];
+    Writer b(body, sizeof body);
+    writeWaypoint2Body(b, wp);
+    w.u8((uint8_t)b.n);
+    w.bytes(body, b.n);
+    if (!b.ok) w.ok = false;
+}
+
 // ---------------------------------------------------------------------------
 // store
 
@@ -211,19 +245,35 @@ const Waypoint *WaypointStore::findByName(const char *name) const
     return nullptr;
 }
 
-Status WaypointStore::put(const Waypoint &w)
+Status WaypointStore::put(const Waypoint &w, bool keepTime)
 {
-    for (size_t i = 0; i < n_; i++) {
-        if (wp_[i].id == w.id) {
-            wp_[i] = w;
-            rev_++;
-            return S_OK;
-        }
+    size_t i = 0;
+    while (i < n_ && wp_[i].id != w.id) i++;
+    if (i == n_) {
+        if (n_ >= NAVLINK_MAX_WP) return S_FULL;
+        n_++;
+        wp_[i] = w;
+        if (keepTime) wp_[i].time = 0;
+    } else {
+        uint32_t old = wp_[i].time;
+        wp_[i] = w;
+        if (keepTime) wp_[i].time = old;
     }
-    if (n_ >= NAVLINK_MAX_WP) return S_FULL;
-    wp_[n_++] = w;
     rev_++;
+    if ((w.id & 0x80000000u) && (w.id & kMarkSeqMax) > markSeq_) markSeq_ = w.id & kMarkSeqMax;
     return S_OK;
+}
+
+uint32_t waypointDigest(const WaypointStore &s)
+{
+    uint32_t sum = 0;
+    for (size_t i = 0; i < s.count(); i++) {
+        uint8_t body[kWp2MaxBytes];
+        Writer w(body, sizeof body);
+        writeWaypoint2Body(w, *s.at(i));
+        sum += crc32(body, w.n);
+    }
+    return sum;
 }
 
 static char lowerAscii(char c) { return c >= 'A' && c <= 'Z' ? (char)(c + 32) : c; }
@@ -352,23 +402,41 @@ bool Server::gotoWaypoint(uint32_t id, uint32_t nowMs)
     return true;
 }
 
-Status markWaypoint(WaypointStore &s, double lat, double lon, int altM, Waypoint *out)
+Status markWaypoint(WaypointStore &s, double lat, double lon, int altM, Waypoint *out, uint32_t timeUtc)
 {
-    uint32_t n = 0;
-    for (size_t i = 0; i < s.count(); i++) {
-        uint32_t id = s.at(i)->id;
-        if ((id & 0x80000000u) && (id & 0x7FFFFFFFu) > n) n = id & 0x7FFFFFFFu;
-    }
-    n++;
+    if (s.count() >= NAVLINK_MAX_WP) return S_FULL;
+    // the next number after the sequence; a live id above it cannot exist (puts raise the sequence), the loop is a safety net
+    uint32_t n = s.markSeq();
+    do {
+        if (n >= kMarkSeqMax) return S_FULL; // used up: never wrap around to a number handed out before
+        n++;
+    } while (s.find(0x80000000u | n));
     Waypoint w;
     w.id = 0x80000000u | n;
     w.lat = (int32_t)(lat * 1e7 + (lat < 0 ? -0.5 : 0.5));
     w.lon = (int32_t)(lon * 1e7 + (lon < 0 ? -0.5 : 0.5));
     w.alt = altM < -32767 ? (int16_t)-32768 : altM > 32767 ? (int16_t)32767 : (int16_t)altM;
+    w.time = timeUtc >= kMinMarkTime ? timeUtc : 0;
     snprintf(w.name, sizeof w.name, "Mark %u", (unsigned)n);
-    Status st = s.put(w);
+    Status st = s.put(w); // raises the sequence to n
     if (st == S_OK && out) *out = w;
     return st;
+}
+
+Status markAndSave(WaypointStore &s, double lat, double lon, int altM, uint32_t timeUtc, bool (*save)(void *), void *ctx, Waypoint *out)
+{
+    uint32_t seq = s.markSeq(), rev = s.rev();
+    Waypoint w;
+    Status st = markWaypoint(s, lat, lon, altM, &w, timeUtc);
+    if (st != S_OK) return st;
+    if (save && !save(ctx)) {
+        s.del(w.id);
+        s.setRev(rev);
+        s.setMarkSeq(seq);
+        return S_INTERNAL;
+    }
+    if (out) *out = w;
+    return S_OK;
 }
 
 size_t WaypointStore::del(uint32_t id)
@@ -572,7 +640,50 @@ bool saveState(Sink &out, const WaypointStore &s, const RouteStore &rs, const na
         if (!put(out, w)) return false;
         if (!out.write(ri.pts, (size_t)ri.npoints * kPointBytes)) return false; // straight from where it lives
     }
+    // 0.11 sections after the routes (older firmware never reads this far)
+    bool anyTime = false;
+    for (size_t i = 0; i < s.count(); i++) anyTime |= s.at(i)->time != 0;
+    if (anyTime) {
+        Writer w(tmp, sizeof tmp);
+        w.u8('T');
+        w.u16((uint16_t)(1 + 4 * s.count()));
+        w.u8((uint8_t)s.count());
+        if (!put(out, w)) return false;
+        for (size_t i = 0; i < s.count(); i++) {
+            Writer t(tmp, sizeof tmp);
+            t.u32(s.at(i)->time);
+            if (!put(out, t)) return false;
+        }
+    }
+    if (s.markSeq()) {
+        Writer w(tmp, sizeof tmp);
+        w.u8('M');
+        w.u16(4);
+        w.u32(s.markSeq());
+        if (!put(out, w)) return false;
+    }
     return true;
+}
+
+// Sections after the routes. Lenient on purpose: a section that does not fit or does not match is ignored, the rest stays loaded.
+static void readSections(Reader &r, WaypointStore &s)
+{
+    while (r.left() >= 3) {
+        uint8_t tag = r.u8();
+        uint16_t len = r.u16();
+        if (len > r.left()) return; // damaged tail
+        Reader b(r.p + r.i, len);
+        r.i += len;
+        if (tag == 'T') {
+            uint8_t cnt = b.u8();
+            if (b.ok && cnt == s.count() && b.left() >= 4u * cnt)
+                for (uint8_t i = 0; i < cnt; i++) s.setTime(i, b.u32());
+        } else if (tag == 'M') {
+            uint32_t m = b.u32();
+            if (b.ok && m <= kMarkSeqMax && m > s.markSeq()) s.setMarkSeq(m); // never below the highest live mark
+        }
+        // other tags: written by a later firmware, skipped
+    }
 }
 
 struct CountSink : Sink {
@@ -651,7 +762,10 @@ bool parseState(const uint8_t *in, size_t n, WaypointStore *s, RouteStore *rs, n
             r.i += bytes;
         }
         if (apply) {
-            if (s) s->setRev(rev);
+            if (s) {
+                s->setRev(rev);
+                readSections(r, *s);
+            }
             if (e) {
                 e->setConfig(c);
                 // after a reboot navigation always comes back paused: one press continues
@@ -745,8 +859,11 @@ void Server::hello(uint8_t ch, const Frame &f)
     reply(ch, f.type, f.seq, ver == kProtoVersion ? S_OK : S_BAD_PARAM, b, w.n);
 }
 
-void Server::wpPut(uint8_t ch, const Frame &f)
+// WP_PUT (v1 records: a replaced waypoint keeps its time, a new one gets 0) and WP_PUT2 (wp2 records: the host's time is
+// stored, 0 included). Same validation and statuses for both.
+void Server::wpPut(uint8_t ch, const Frame &f, bool v2)
 {
+    if (v2 && !(caps_.features & F_WP_EXT)) { reply(ch, f.type, f.seq, S_UNKNOWN_TYPE); return; }
     uint8_t count = 0;
     size_t added = 0;
     for (int pass = 0; pass < 2; pass++) { // pass 0 validates everything, pass 1 stores
@@ -755,11 +872,11 @@ void Server::wpPut(uint8_t ch, const Frame &f)
         if (!r.ok || count == 0) { reply(ch, f.type, f.seq, S_MALFORMED); return; }
         for (uint8_t i = 0; i < count; i++) {
             Waypoint w;
-            Status st = readWaypoint(r, w);
+            Status st = v2 ? readWaypoint2(r, w) : readWaypoint(r, w);
             if (st != S_OK) { reply(ch, f.type, f.seq, st); return; }
             if (pass == 0) {
                 if (!store_.find(w.id)) added++;
-            } else if (store_.put(w) != S_OK) {
+            } else if (store_.put(w, !v2) != S_OK) {
                 reply(ch, f.type, f.seq, S_FULL);
                 return;
             }
@@ -801,8 +918,9 @@ void Server::storeChanged()
     onEvent(ev);
 }
 
-void Server::wpList(uint8_t ch, const Frame &f)
+void Server::wpList(uint8_t ch, const Frame &f, bool v2)
 {
+    if (v2 && !(caps_.features & F_WP_EXT)) { reply(ch, f.type, f.seq, S_UNKNOWN_TYPE); return; }
     Reader r(f.payload, f.len);
     uint16_t start = r.u16();
     uint8_t maxN = r.u8();
@@ -814,14 +932,31 @@ void Server::wpList(uint8_t ch, const Frame &f)
     w.u8(0); // count, patched below
     uint8_t cnt = 0;
     for (size_t i = start; i < store_.count() && cnt < maxN; i++) {
-        uint8_t tmp[48];
+        uint8_t tmp[kWp2MaxBytes];
         Writer rec(tmp, sizeof tmp);
-        writeWaypoint(rec, *store_.at(i));
+        if (v2) writeWaypoint2(rec, *store_.at(i));
+        else writeWaypoint(rec, *store_.at(i));
         if (w.n + rec.n > sizeof b) break;
         w.bytes(tmp, rec.n);
         cnt++;
     }
     b[2] = cnt;
+    reply(ch, f.type, f.seq, S_OK, b, w.n);
+}
+
+// STORE_DIGEST: request empty (both) or which:u8 (bit 0 waypoints, bit 1 routes); a part not asked for answers digest 0.
+void Server::storeDigest(uint8_t ch, const Frame &f)
+{
+    if (!(caps_.features & F_STORE_DIGEST)) { reply(ch, f.type, f.seq, S_UNKNOWN_TYPE); return; }
+    uint8_t which = f.len ? f.payload[0] : 3;
+    if (which & ~3) { reply(ch, f.type, f.seq, S_BAD_PARAM); return; }
+    uint8_t b[16];
+    Writer w(b, sizeof b);
+    w.u32(store_.rev());
+    w.u16((uint16_t)store_.count());
+    w.u16((uint16_t)routes_.count());
+    w.u32((which & 1) ? waypointDigest(store_) : 0);
+    w.u32((which & 2) ? routeDigest(routes_) : 0);
     reply(ch, f.type, f.seq, S_OK, b, w.n);
 }
 
@@ -1050,6 +1185,31 @@ static void writeRouteEntry(Writer &w, const RouteInfo &ri)
     w.str(ri.name);
 }
 
+uint32_t routeDigest(const RouteStore &rs)
+{
+    uint32_t sum = 0;
+    for (size_t i = 0; i < rs.count(); i++) {
+        const RouteInfo &ri = *rs.at(i);
+        uint8_t tmp[48];
+        Writer h(tmp, sizeof tmp);
+        h.u32(ri.id);
+        h.u8(ri.flags);
+        h.u16(ri.corridor);
+        h.u16(ri.npoints);
+        h.str(ri.name);
+        uint32_t c = crc32(tmp, h.n);
+        for (uint16_t k = 0; k < ri.npoints; k++) {
+            nav::RoutePoint p;
+            unpackPoint(ri.pts + (size_t)k * kPointBytes, p); // the points were validated when the route was stored or loaded
+            Writer pw(tmp, sizeof tmp);
+            writeRoutePoint(pw, p);
+            c = crc32(tmp, pw.n, c);
+        }
+        sum += c;
+    }
+    return sum;
+}
+
 void Server::rtList(uint8_t ch, const Frame &f)
 {
     Reader r(f.payload, f.len);
@@ -1255,9 +1415,12 @@ void Server::handle(uint8_t ch, const Frame &f, uint32_t now)
         mask_[ch] = f.payload[0] & 7;
         reply(ch, f.type, f.seq, S_OK);
         break;
-    case T_WP_PUT: wpPut(ch, f); break;
+    case T_WP_PUT: wpPut(ch, f, false); break;
     case T_WP_DEL: wpDel(ch, f); break;
-    case T_WP_LIST: wpList(ch, f); break;
+    case T_WP_LIST: wpList(ch, f, false); break;
+    case T_WP_PUT2: wpPut(ch, f, true); break;
+    case T_WP_LIST2: wpList(ch, f, true); break;
+    case T_STORE_DIGEST: storeDigest(ch, f); break;
     case T_NAV_GOTO: navGoto(ch, f, now); break;
     case T_NAV_CTRL: navCtrl(ch, f, now); break;
     case T_NAV_ROUTE: navRoute(ch, f, now); break;

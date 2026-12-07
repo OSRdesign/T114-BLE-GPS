@@ -2,6 +2,11 @@
 #include <Arduino.h>
 #include "flash/flash_nrf5x.h"
 
+// The store is read in place (memory mapped flash). The host test (tools/test/store_test.cpp) maps it onto a fake flash.
+#ifndef FLASHSTORE_MEM
+#define FLASHSTORE_MEM(addr) ((const uint8_t *)(uintptr_t)(addr))
+#endif
+
 static const uint32_t MAGIC = 0x54534C4E; // "NLST"
 
 uint32_t crc32Bytes(const uint8_t *p, size_t n, uint32_t crc)
@@ -18,11 +23,11 @@ static uint32_t slotAddr(int s) { return FlashStore::kBase + (uint32_t)s * Flash
 
 bool FlashStore::valid(uint32_t slot, Header &h)
 {
-    const Header *p = (const Header *)slotAddr(slot);
+    const Header *p = (const Header *)FLASHSTORE_MEM(slotAddr(slot));
     h = *p;
     if (h.magic != MAGIC || h.len > kPayloadMax) return false;
     if (h.hcrc != crc32Bytes((const uint8_t *)&h, 16)) return false;
-    return crc32Bytes((const uint8_t *)slotAddr(slot) + kPage, h.len) == h.crc;
+    return crc32Bytes(FLASHSTORE_MEM(slotAddr(slot) + kPage), h.len) == h.crc;
 }
 
 void FlashStore::begin()
@@ -38,7 +43,7 @@ const uint8_t *FlashStore::data(size_t &len) const
 {
     if (_cur < 0) { len = 0; return nullptr; }
     len = _len;
-    return (const uint8_t *)slotAddr(_cur) + kPage;
+    return FLASHSTORE_MEM(slotAddr(_cur) + kPage);
 }
 
 bool FlashStore::beginWrite()
