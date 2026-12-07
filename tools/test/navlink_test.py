@@ -1,6 +1,7 @@
 """Tests for the NavLink reference codec: python tools/test/navlink_test.py"""
-import os, random, struct, sys
+import os, random, struct, sys, zlib
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "navlink"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import navlink as n
 
 # CRC and COBS known answers
@@ -56,5 +57,38 @@ assert n.decode_nav_state(n.encode_nav_state(mode="goto"))["heading"] is None
 
 # strings are cut on a character boundary
 assert n.string("é" * 20, 24) == bytes([24]) + "é".encode() * 12
+
+# v1.1 wp2 records: len + the v1 record + time; a reader skips fields it does not know
+r2 = n.waypoint2(7, 48.8584, 2.2945, "Tour Eiffel", alt=35, radius_m=30, symbol=1, time=1767225600)
+assert r2[0] == len(r2) - 1 == 30 + 4 and r2[1:-4] == n.waypoint(7, 48.8584, 2.2945, "Tour Eiffel", alt=35, radius_m=30, symbol=1)
+assert r2[-4:] == struct.pack("<I", 1767225600) and len(n.waypoint2(1, 0, 0, "x" * 30)) == 48       # the longest record
+ext = bytes([r2[0] + 3]) + r2[1:] + b"" + r2
+rd = n.Reader(ext)
+a, b2 = n.decode_waypoint2(rd), n.decode_waypoint2(rd)
+assert a == b2 and a["time"] == 1767225600 and a["name"] == "Tour Eiffel" and rd.left() == 0
+total, lst = n.decode_wp_list2(struct.pack("<HB", 1, 1) + r2)
+assert total == 1 and n.waypoint2_from(lst[0]) == r2[1:]
+# digests: sum of zlib crc32 of each record, order free
+assert n.digest_waypoints([]) == 0 and n.digest_routes([]) == 0
+w_a, w_b = dict(lst[0]), dict(lst[0], id=8, time=0)
+assert n.digest_waypoints([w_a, w_b]) == n.digest_waypoints([w_b, w_a]) == (zlib.crc32(n.waypoint2_from(w_a)) + zlib.crc32(n.waypoint2_from(w_b))) & 0xFFFFFFFF
+assert n.digest_waypoints([dict(w_a, time=1767225601)]) != n.digest_waypoints([w_a])
+entry = dict(id=0x1234, flags=0, corridor=40, npoints=2, name="R")
+pts = [dict(lat=48.0, lon=2.0, flags=1, label="A"), dict(lat=48.1, lon=2.1, flags=0, label="")]
+want = zlib.crc32(struct.pack("<IBHH", 0x1234, 0, 40, 2) + n.string("R", 24) + n.route_point(48.0, 2.0, "A", 1) + n.route_point(48.1, 2.1, "", 0))
+assert n.digest_routes([(entry, pts)]) == want
+assert n.decode_store_digest(struct.pack("<IHHII", 5, 2, 1, 0xAABBCCDD, 7)) == dict(store_rev=5, wp_count=2, rt_count=1, wp_digest=0xAABBCCDD, rt_digest=7)
+assert n.store_digest() == b"" and n.store_digest(1) == b""
+# GPX symbols and times
+import gpx
+assert gpx.symbol_for("Summit") == 8 and gpx.symbol_for(" campground ") == 3 and gpx.symbol_for("Landmark") == 0 and gpx.symbol_for(None) == 0
+assert [gpx.symbol_for(nm) for nm in n.SYMBOLS] == list(range(16))
+assert gpx.parse_time("2026-01-01T00:00:10Z") == 1767225610 and gpx.parse_time("2026-01-01T01:00:10+01:00") == 1767225610 and gpx.parse_time("x") is None
+
+# response vectors made from the firmware's own code (docs/navlink-vectors.json): CRC, COBS, layouts (no compiler needed)
+import json
+import navlink_vectors  # tools/test/navlink_vectors.py; `python tools/test/navlink_vectors.py` regenerates them from the C++ code and compares
+with open(navlink_vectors.OUT, encoding="utf-8") as f:
+    navlink_vectors.check_file(json.load(f))
 
 print("navlink tests passed")

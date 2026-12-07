@@ -317,7 +317,7 @@ void Ui::onLong(Gnss &gnss, Battery &bat, Links &links, Trip &trip)
                     snprintf(t, sizeof t, "MARKED %s", name);
                     showToast(t, C_OK);
                 } else {
-                    showToast(r == NavSource::MARK_NO_FIX ? "NO FIX" : "WAYPOINTS FULL", C_BAD);
+                    showToast(r == NavSource::MARK_NO_FIX ? "NO FIX" : r == NavSource::MARK_SAVE_FAILED ? "SAVE FAILED" : "WAYPOINTS FULL", C_BAD);
                 }
                 break;
             }

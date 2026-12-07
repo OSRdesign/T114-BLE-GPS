@@ -29,7 +29,7 @@ Settings carousel (hold to edit, press to change, hold to save):
 
 Regenerate with `python tools/render/build.py` (needs `zig`, Pillow, and one `pio run` first).
 Unit tests for the coordinate, time and sun code: `python tools/test/run_tests.py`.
-Navigation engine, NavLink protocol and CLI (host build of the real firmware code plus a simulator): `python tools/test/run_nav_tests.py`; codec only: `python tools/test/navlink_test.py`.
+Navigation engine, NavLink protocol, flash store and CLI (host build of the real firmware code plus a simulator): `python tools/test/run_nav_tests.py`; codec only: `python tools/test/navlink_test.py`. Release notes: `CHANGELOG.md`.
 
 ## Button (the only user button)
 Main carousel (9 pages: position, navigate, speed, GNSS, time and sun, trip, links, Bluetooth, settings):
@@ -148,6 +148,14 @@ the log. While moving with a fix the device records a point about every 10 m (so
 that keeps the last 8160 points, survives firmware updates and a power cut, and is exported with `trk-get` as GPX with
 time and altitude. The TRIP page shows how many points are logged. Details: `docs/NAVLINK.md` section 6.3.1.
 
+**Waypoint time, symbols and marks that keep their number (since 0.11, NavLink v1.1).** A mark now stores the UTC time of the
+fix it was made from, and is saved to flash at once: the screen says *MARKED Mark n* only after the save worked (*SAVE FAILED*
+otherwise, nothing is kept). Mark numbers are never handed out twice, even after deleting marks or a power cut. Hosts that know
+NavLink v1.1 can send and read waypoint times and one of 16 registered symbols (camp, water, summit, ...; the device keeps them,
+it draws no symbol), and ask for a store digest to check that their copy matches. Older hosts see no difference. The CLI can
+export every waypoint and route to a JSON backup and put them back (the flash store is not part of a firmware file). Details:
+`docs/NAVLINK.md` sections 5.4, 5.4a and 6.3.
+
 **Going to a waypoint from the device (since 0.8).** No host needed: *LAST MARK* in the POSITION menu starts navigation to
 the newest mark (the menu shows its name and distance), and *GO TO...* or a hold on the NAVIGATE page (when there is no
 target) opens a picker over every waypoint: marks first, newest first, then the rest nearest first (by name without a fix).
@@ -170,6 +178,7 @@ python tools/navlink/navlink_cli.py --usb COM13 put-gpx hike.gpx --tracks   # ro
 python tools/navlink/navlink_cli.py --usb COM13 routes   # then: follow <id> [--reverse] [--start nearest], next, prev, reverse
 python tools/navlink/navlink_cli.py --ble state                   # pair the board in the OS first
 python tools/navlink/navlink_cli.py --usb COM13 trk-get walk.gpx --waypoints   # the track log (and marks) as GPX
+python tools/navlink/navlink_cli.py --usb COM13 export backup.json   # every waypoint and route (0.11: import, sync-check)
 ```
 
 Over Bluetooth NavLink always needs the paired (PIN) link. Design and protocol:

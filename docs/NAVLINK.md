@@ -1,8 +1,13 @@
 # NavLink: sending waypoints and routes to the T114 (and its ESP32 sibling)
 
-Status: design, protocol version 1, not implemented in the firmware yet. The reference codec
-(`tools/navlink/navlink.py`) and its tests (`python tools/test/navlink_test.py`) exist; every byte
-example below was produced by that codec.
+Status: **NavLink v1 is implemented and frozen as of firmware 0.10.0** (protocol version 1, section 5.7). Messages and features
+arrived in 0.4 to 0.7 (version table in section 5.7); 0.8 to 0.10 added device side features only. **Firmware 0.11.0 adds NavLink
+v1.1**, only by addition (`ver` stays 1, feature bits 8 and 9): waypoint time and a symbol table (`WP_PUT2`, `WP_LIST2`), mark ids
+that are never handed out twice, and `STORE_DIGEST` (sections 5.3, 5.4, 5.4a, 6.2, 6.3). The reference codec
+(`tools/navlink/navlink.py`) and its tests (`python tools/test/navlink_test.py`) exist; every request byte example below was
+produced by that codec, and the response byte vectors (`docs/navlink-vectors.json`, section 5.6a) by the firmware's own code.
+Sections 1 to 3 and 11 keep the design wording of the first version of this document. The v1.1 design notes are in
+`docs/NAVLINK-v1.1-proposal.md`; where it and this document differ, this document describes what 0.11 does.
 
 ## 1. What we want
 
@@ -168,6 +173,9 @@ Altitude `int16` metres, `-32768` = unknown.
 | 0x10 | WP_PUT | `count:u8, waypoint[count]` | `stored:u8` |
 | 0x11 | WP_DEL | `mode:u8, count:u8, id:u32[count]` (mode 0 listed, 1 all) | `deleted:u16` |
 | 0x12 | WP_LIST | `start:u16, max:u8` | `total:u16, count:u8, waypoint[count]` |
+| 0x13 | WP_PUT2 (v1.1, bit 8) | `count:u8, wp2[count]` | `stored:u8` |
+| 0x14 | WP_LIST2 (v1.1, bit 8) | `start:u16, max:u8` | `total:u16, count:u8, wp2[count]` |
+| 0x15 | STORE_DIGEST (v1.1, bit 9) | (none) for both, or `which:u8` (bit 0 waypoints, bit 1 routes) | `store_rev:u32, wp_count:u16, rt_count:u16, wp_digest:u32, rt_digest:u32` (section 5.4a) |
 | 0x20 | RT_BEGIN | `id:u32, flags:u8, corridor:u16, npoints:u16, length_m:u32, name:str` | (none) |
 | 0x21 | RT_POINTS | `start:u16, count:u8, point[count]` | `next_expected:u16` |
 | 0x22 | RT_END | `crc32:u32` | `length_m:u32, store_rev:u32` |
@@ -193,7 +201,7 @@ trailing bytes it does not know (so later versions can append fields) and answer
 types it does not implement. `ver` is the major version: change it only for incompatible changes.
 
 `features` bits: 0 waypoints, 1 routes, 2 navigation, 3 events, 4 track log, 5 compass
-present, 6 config, 7 LNS Navigation output.
+present, 6 config, 7 LNS Navigation output, 8 waypoint records with time (`WP_PUT2`, `WP_LIST2`, v1.1), 9 `STORE_DIGEST` (v1.1).
 
 `STREAM_SET` mask: bit 0 `NAV_STATE` at 1 Hz while navigating, bit 1 events, bit 2 `NAV_STATE` also
 while idle (heartbeat). Everything is off after a connection starts, so an idle client costs no airtime.
@@ -208,9 +216,28 @@ while idle (heartbeat). Everything is off after a connection starts, so an idle 
 | lat, lon | i32, i32 | degrees x 1e7 |
 | alt | i16 | metres, -32768 unknown |
 | radius | u16 | arrival radius in metres, 0 = device default |
-| symbol | u8 | 0 generic; the rest is a host / UI convention |
+| symbol | u8 | registered values below (v1.1); the device stores and sends it, draws no glyph |
 | flags | u8 | bit 0 hidden (kept, not listed on the device) |
 | name | str | at most 24 bytes UTF-8, control characters are rejected |
+
+**wp2** (v1.1, `WP_PUT2` and `WP_LIST2`): `len:u8` followed by a body of `len` bytes. The body is the v1 waypoint record above,
+unchanged, followed by `time:u32`: UTC seconds since 1970 of creation or last edit by its author, 0 = unknown. A reader takes the
+fields it knows and skips to `len`, so later versions can append fields without a new message; a body too short for the fields
+up to `time`, or a `len` past the end of the frame, is `MALFORMED`. At most 48 bytes (1 + 19 + 24 + 4), so a `WP_LIST2` response
+holds 4 records at the longest names (7 with 8 character names) and a `WP_PUT2` request at least 4. `WP_PUT2` checks every record before
+it stores any (as `WP_PUT`) and stores the host's time, 0 included. `WP_PUT` (v1) on an id that exists keeps the stored time; on a
+new id the time is 0. `WP_LIST` (v1) is unchanged. Device marks take the time of the GPS fix they are made from (section 6.2);
+NMEA `WPL` gives 0 to a new waypoint and keeps the time of one it moves.
+
+**Symbols** (v1.1, no wire change: the u8 was already there): 0 to 15 are registered, 16 to 127 reserved for later registration,
+128 to 255 private to a host. The device stores and sends every value and shows none of them (no glyphs in 0.11).
+
+| Value | Name | Value | Name | Value | Name | Value | Name |
+|---|---|---|---|---|---|---|---|
+| 0 | generic | 4 | parking | 8 | summit | 12 | first aid |
+| 1 | flag | 5 | water | 9 | viewpoint | 13 | harbour |
+| 2 | home | 6 | food | 10 | danger | 14 | trailhead |
+| 3 | camp | 7 | fuel | 11 | information | 15 | shelter |
 
 **route point** (10 bytes plus the label text, at most 22):
 
@@ -223,6 +250,14 @@ while idle (heartbeat). Everything is off after a connection starts, so an idle 
 **route header** (in `RT_BEGIN`, `RT_LIST`): `id:u32, flags:u8` (bit 0 loop), `corridor:u16` (metres, 0 = device
 default), `npoints:u16`, `length_m:u32` (0 from the host = the device computes it), name `str` at most 24 bytes.
 `RT_LIST` entries are exactly: `id:u32, flags:u8, corridor:u16, npoints:u16, length_m:u32, name:str`.
+
+**Device mark ids** (bit 31 set): `0x80000000 | n` with `n` one more than the store's mark sequence. Since 0.11 the sequence
+only grows: deleting a mark (`WP_DEL`, the picker, `WP_DEL` mode 1) never lowers it, it is saved with the store (section 6.3) and
+a mark is saved before it is shown or listed, so a number is never handed out twice, across power cuts too. A `WP_PUT` or
+`WP_PUT2` of any id with bit 31 raises the sequence to at least that number (a host that writes such ids moves the device's
+numbering on; harmless, but visible). At `0x7FFFFFFF` "mark here" answers full instead of wrapping. Ids made from NMEA names
+(section 6.5, bit 31 clear) are identities by name, not part of this rule. Limit: if the saved sequence is lost (a damaged image,
+or a downgrade to 0.10 followed by a save) it restarts from the highest mark still stored.
 
 **nav state record** (40 bytes, used by `NAV_STATE` and `NAV_STATE_GET`):
 
@@ -241,6 +276,21 @@ default), `npoints:u16`, `length_m:u32` (0 from the host = the device computes i
 | 30 | remaining | u32 | metres to the end of the route (goto: = distance) |
 | 34 | eta | u32 | seconds to the end, `0xFFFFFFFF` unknown |
 | 38 | speed | u16 | smoothed ground speed, cm/s |
+
+### 5.4a Store digest (v1.1)
+
+`STORE_DIGEST` answers "is my copy of the device identical?" without trusting `store_rev` (which a power cut can repeat for other
+content, section 6.3). Request: empty (both parts) or `which:u8`, bit 0 waypoints, bit 1 routes; a part not asked for answers
+digest 0, the counts are always filled, other bits are `BAD_PARAM`. Each digest is the **sum mod 2^32 of the zlib CRC-32 of every
+record**, so the order of the records does not matter and the device needs no buffer:
+
+- waypoint record = the wp2 body (the v1 record and `time`, without the `len` byte);
+- route record = `id:u32, flags:u8, corridor:u16, npoints:u16, name:str` (the `RT_LIST` entry without `length_m`, which the device
+  computes) followed by every point exactly as `RT_GET` sends it (`lat:i32, lon:i32, flags:u8, label:str`).
+
+Empty store: both digests 0. It is computed on request, not cached; a full store (156 KB of routes) takes an estimated few tens of
+milliseconds on the nRF52840 (not measured yet). A host compares it with the same sums over its own copy (`navlink.digest_waypoints`,
+`navlink.digest_routes` in the reference codec; `navlink_cli.py sync-check`), and on a mismatch reads `WP_LIST2` / `RT_GET` again.
 
 **event codes:** 1 waypoint reached, 2 route complete, 3 off route (`value` = xte in cm), 4 back on
 route, 5 distance alert (`value` = threshold in metres), 6 navigation started, 7 navigation stopped,
@@ -314,6 +364,62 @@ nearest leg, seq 7:
 c0 05 31 07 34 12 01 01 02 01 01 03 55 bb 00
 ```
 
+### 5.6a Response byte vectors
+
+`docs/navlink-vectors.json` holds exact bytes, framed (`c0 ... 00`) and unframed (`body` = type, seq, payload, CRC; `payload` =
+status byte + response body), for the responses HELLO (empty and populated), WP_PUT, WP_LIST, RT_BEGIN, RT_POINTS, RT_END, RT_LIST,
+RT_GET, TRK_INFO, TRK_READ, NAV_GOTO, STREAM_SET, NAV_STATE_GET, the unsolicited NAV_STATE, and the errors NOT_FOUND, UNKNOWN_TYPE,
+MALFORMED, BAD_PARAM and FULL, each next to the request that produced it and the fields the reference codec decodes from it.
+Since 0.11 the file also has the v1.1 responses (after `err_full`): WP_PUT2, WP_LIST2 (all and one page), the v1 WP_LIST of the same
+store, a v1 WP_PUT that keeps the time, STORE_DIGEST (both, waypoints only, routes only; the check recomputes both digests from the
+listings in the file) and the errors MALFORMED (a wp2 too short for its time) and BAD_PARAM (an undefined `which` bit). The v1
+entries are unchanged except in HELLO: `features` (0x5F to 0x35F) and, in `hello_populated`, `free_bytes` (7 bytes less: the image
+now carries the mark sequence section, section 6.3).
+A C++ client can replay them with no device: feed the `framed` bytes of a response to the parser and compare the decoded fields.
+
+How they were made: `python tools/test/navlink_vectors.py --write` builds the host simulator (the real `lib/navlink` server and
+`lib/navcore` engine, `NAVLINK_MAX_WP=128`, `NAVLINK_MAX_RT=16`, state limit 159744 bytes like the device), sends the requests in order
+and records every response frame as the C++ encoder wrote it. Without `--write` the script regenerates and compares (needs `zig`);
+`--check` only validates the committed file (CRC, COBS, layouts; no compiler), and `navlink_test.py` runs that check. The vectors were
+**not captured from a physical device**; the simulator differs from a T114 in `device_id`, `model` (`sim`), `fw` (`test`), `free_bytes`,
+the track log size (`capacity` 1020 against 8160) and the virtual clock. A real HELLO and WP_LIST from a 0.10.0 board agree with the layout
+(`features` 0x5F, `max_frame` 240, 128 / 16 / 1000); the v1.1 vectors have not been compared with a board yet. Not covered: BUSY
+(needs two channels), a response split over several notifications, EVENT frames.
+
+### 5.7 Version table and freeze
+
+**NavLink v1 is frozen as of firmware 0.10.0.** `ver` stays 1. What may change from here, and only by adding:
+
+- new message types (unused ids; a device answers `UNKNOWN_TYPE` to an id it does not know, so a client must check `features`);
+- new `features` bits (bits 10 to 31 are free; bits 8 and 9 are taken by v1.1; bits 5 and 7 are reserved, see the table);
+- new event codes (11 and up), config keys (8 and up), status codes (12 and up), `STREAM_SET` mask bits;
+- fields **appended** to the end of a response body, a request payload, or the nav state record. Receivers ignore trailing bytes
+  they do not know (the rule in 5.3, which therefore holds for clients too: a client must not reject a HELLO or NAV_STATE longer than it expects).
+
+Never: reuse or renumber a type, status, feature bit, event code or config key; change the layout or meaning of an existing field; insert
+a field before the end; add a field inside a record that sits in an array without a length prefix (waypoint, route point, route entry,
+track point, config pair): those need a new message type or a feature bit. An incompatible change is `ver` 2 and a new HELLO.
+
+What 0.4 to 0.10 contain (checked against the code of each release: the `Server::handle` switch of 0.4 `0b1e367`, 0.5 `fa73755`, 0.6 `a1ce5c3`,
+0.7 `938376d`, 0.8 `b06b09e` and the tags 0.9, 0.10; 0.4 and 0.5 have no git tag, the commit is named in brackets):
+
+| First firmware | Messages and features |
+|---|---|
+| 0.4 (`0b1e367`) | HELLO, PING, STREAM_SET; WP_PUT, WP_DEL, WP_LIST; NAV_GOTO, NAV_CTRL (ops 0 to 2; 3 to 5 answered `BAD_STATE`), NAV_STATE_GET; NAV_STATE, EVENT (codes 1 to 10); CFG_SET, CFG_GET (keys 1 to 7). Feature bits 0 waypoints, 2 navigation, 3 events, 6 config. Route types answered `UNKNOWN_TYPE`. Flash image version 1 |
+| 0.5 (`fa73755`) | RT_BEGIN, RT_POINTS, RT_END, RT_ABORT, RT_DEL, RT_LIST, RT_GET; NAV_ROUTE; NAV_CTRL ops 3 to 6 on routes (6 reverse is new in 0.5). Feature bit 1 routes. Dedicated flash store, image version 2 |
+| 0.6 (`a1ce5c3`) | no NavLink message. LNS Navigation (0x2A68) and LN Control Point (0x2A6B), NMEA RMB / XTE / WPL output. Feature bit 7 is **not** set by any release (LNS Navigation is found through GATT, not HELLO) |
+| 0.7 (`938376d`) | TRK_INFO, TRK_READ, TRK_CLEAR, TRK_SET; feature bit 4 track log. Device made waypoints (ids with bit 31) and event 10 for them: "mark here" |
+| 0.8 | no NavLink message. Go to from the device (last mark, picker) |
+| 0.9 | no NavLink message. Delete a waypoint from the picker (event 10, `store_rev` + 1) |
+| 0.10 | no NavLink message. NMEA WPL / RTE accepted on USB (same store, same event 10) |
+| 0.11 | **v1.1**: WP_PUT2, WP_LIST2 (feature bit 8, wp2 records with time), STORE_DIGEST (feature bit 9); registered symbols 0 to 15; mark ids never handed out twice (persistent sequence, a mark is saved before it shows); image sections 'T' and 'M' after the routes, image version still 2. HELLO `features` 0x35F on a T114 |
+
+Feature bit 5 (compass) is reserved and never set (the T114 has no magnetometer). Feature bit 7 stays unadvertised in 0.11 as well.
+`HELLO.fw` is the release string (`0.11.0`); gate on `features`, use the version only to explain a missing feature. The wire format of
+every message above is identical in every release that has it. A v1.1 client talking to a 0.10 device sees bits 8 and 9 clear (and
+`UNKNOWN_TYPE` for 0x13 to 0x15) and falls back to `WP_PUT`, `WP_LIST` and `store_rev`; a v1 client talking to 0.11 sees nothing new
+except that mark ids stop repeating.
+
 ## 6. Device side
 
 ### 6.1 Navigation engine
@@ -360,9 +466,12 @@ and driving. Legs longer than 200 km are rejected at upload.
   hardware on the T114: the host can beep or speak on `EVENT`.
 - Settings additions: arrival radius, corridor width, alert distances (list of presets), auto advance.
 - Position page, hold: a small menu (mark here, track log switch, screen off, back). **Mark here** stores a waypoint named
-  `Mark n` at the last fix (at most 3 s old, otherwise "NO FIX"), id with bit 31 set (`0x80000000 | n`, numbers are not reused
-  while a later one exists), altitude from the GPS. Event 10 (store changed) tells the host; the waypoint is saved with the
-  other state after 2 s like every change. "WAYPOINTS FULL" when the store has no room.
+  `Mark n` at the last fix (at most 3 s old, otherwise "NO FIX"), id with bit 31 set (`0x80000000 | n` from the mark sequence,
+  section 5.4: since 0.11 never handed out twice), altitude from the GPS and, since 0.11, the UTC time of that fix (when the GPS
+  date and time are fresh and not before 2024, otherwise 0). Since 0.11 the mark is **saved to flash at once**, before the screen
+  confirms it and before a host can list it; if the save fails the mark is undone (waypoint, revision, sequence) and the screen
+  shows "SAVE FAILED". Event 10 (store changed) tells the host once it is saved. "WAYPOINTS FULL" when the store has no room. The
+  save blocks the screen for as long as the flash write takes (one erase of about 85 ms per 4 KB page of the image).
 - **Go to from the device (0.8):** the position menu gains *LAST MARK* (shown with the mark's name, distance and direction) and
   *GO TO...* (when waypoints exist); a hold on the NAV page with no target opens the same picker. The picker lists every
   non-hidden waypoint: marks first (newest first), then the others nearest first when there is a fix, by name otherwise, computed
@@ -386,6 +495,17 @@ Records are tiny (a waypoint 19 to 43 bytes, a route point 10 to 22), so the lim
 | Total | state size at most 156 KB, reported as `free_bytes` in HELLO | |
 
 The application region ends at `0x9D000` (`ld/t114_app.ld`); a firmware update (UF2) only rewrites the pages it carries, so waypoints and routes survive it, as do the Bluetooth bonds. The state is one image (`N L` version 2: revision, waypoints, config, target, routes); routes are fixed 21 byte point records read **in place from flash**, and a save streams waypoints from RAM and routes straight from the old slot into the new one, so no large RAM buffer is needed. Version 1 images (firmware 0.4) still load.
+
+**Sections (0.11).** The image version stays 2, so firmware 0.5 to 0.10 still load a 0.11 image: they stop reading after the last
+route. 0.11 appends optional sections there, each `tag:u8, len:u16, body`: `'T'` waypoint times (`count:u8, time:u32[count]` in
+waypoint order, written only when a time is not 0) and `'M'` the mark sequence (`u32`, written only when not 0). A reader skips a
+tag it does not know; a section that does not fit or does not match (a `'T'` whose count is not the number of waypoints, an `'M'`
+above `0x7FFFFFFF`) is ignored and never blocks the waypoints and routes before it; the sequence never loads below the highest
+mark in the store. Migration needs no step: a 0.10 image loads with times 0 and the sequence at the highest mark; the first save
+writes the sections into the other slot, and the 0.10 copy stays valid until then. **Rollback:** flashing 0.10.0 over 0.11 keeps
+the store region; 0.10 loads the image and ignores the sections; if 0.10 then saves, the times and the sequence are dropped
+(waypoints and routes stay). Capacity: the sections take at most 523 bytes (516 + 7), counted in `free_bytes` and in the route
+size check; a store within 523 bytes of full may fail its first 0.11 save (the old copy stays valid; tested in `store_test.cpp`).
 
 The device advertises the real limits in HELLO (`max_wp`, `max_rt`, `max_pts`, `free_bytes`) and the host adapts: it simplifies a track (Ramer-Douglas-Peucker, tolerance growing from 10 m) to fit.
 
@@ -427,7 +547,8 @@ BLE does not take NMEA input: it needs the authenticated NavLink link.
 
 - `$..WPL,ddmm.mmmm,N,dddmm.mmmm,E,name*hh`: stores a waypoint. Any two letter talker. A name the device already has **moves** that
   waypoint (its id, symbol and flags stay); a new name makes a waypoint with id `crc32("nmea:" + name) & 0x7FFFFFFF`.
-  Names are 1 to 24 characters. Waypoints are saved like those from NavLink (store-changed event, 2 s debounce).
+  Names are 1 to 24 characters. Waypoints are saved like those from NavLink (store-changed event, 2 s debounce). Time (0.11): a new
+  waypoint has time 0, a moved one keeps its time.
 - `$..RTE,total,number,c|w,route name,wp,wp,...*hh`: a route in 1 to 99 sentences. Both `c` (complete) and `w` (working, the first
   name is the leg start) are read as a plain ordered list. The route is built when the last sentence has arrived, from
   waypoints **already in the store, matched by exact name** (send the WPLs first, as chart programs do). Consecutive
@@ -471,7 +592,7 @@ the device also **accepts** `WPL` and `RTE` on USB (section 6.5).
 
 | GPX | Becomes | Rules |
 |---|---|---|
-| `wpt` | waypoint | name cut to 24 bytes on a character boundary, `ele` to alt, `sym` mapped to a symbol or 0 |
+| `wpt` | waypoint | name cut to 24 bytes on a character boundary, `ele` to alt, `sym` mapped to a symbol or 0 (the 16 registered names and common Garmin / OsmAnd names, `gpx.symbol_for`), `time` to the wp2 time when the device has feature bit 8 |
 | `rte` / `rtept` | route | `rtept` name to the point label (12 bytes); consecutive duplicate points removed |
 | `trk` / `trkseg` / `trkpt` | route | joined, then **simplified** (Ramer-Douglas-Peucker, default 10 m) and, if still above the device limit, with a larger tolerance until it fits; the first and last point are always kept |
 | time, extensions, links | ignored | |
@@ -491,6 +612,11 @@ navlink.py scan | state | goto 48.8584 2.2945 "Tour Eiffel" | put-gpx walk.gpx |
 
 with BLE and USB as interchangeable transports, and a simulator that speaks the device side for host tests.
 
+Since 0.11 the tool (`tools/navlink/navlink_cli.py`) also has `export FILE` (every waypoint and route, all fields and times, to JSON:
+the host side backup; the flash store is not part of a UF2), `import FILE [--clear]` (puts them back with the same ids; times only
+reach a device with bit 8) and `sync-check [FILE]` (compares `STORE_DIGEST` with the digest of the listing, and of an export file).
+`put-gpx` maps `sym` and sends `time` with `WP_PUT2`; `ls` shows symbol and time.
+
 ### 8.3 Deck Atlas and phones
 
 - **Deck (Linux, BlueZ).** Pairing needs a BlueZ agent that can take a passkey (`bluetoothctl` with `agent KeyboardOnly`;
@@ -502,17 +628,21 @@ with BLE and USB as interchangeable transports, and a simulator that speaks the 
   the cheapest "mobile app". iOS Safari has no Web Bluetooth (Bluefy and similar browsers do); a native app via Core Bluetooth
   handles pairing prompts by itself. A Flutter or React Native app can reuse the same codec port.
 - Ports of the codec (JavaScript, Dart, Kotlin) are mechanical: framing is 40 lines, the messages are fixed layouts. The Python test vectors
-  in `tools/test/navlink_test.py` are the conformance suite.
+  in `tools/test/navlink_test.py` and the response vectors in `docs/navlink-vectors.json` (section 5.6a) are the conformance suite.
 
 ## 9. Tests
 
-1. **Codec conformance:** the vectors in section 5.6, CRC check value, COBS known answers (all in `navlink_test.py`).
+1. **Codec conformance:** the vectors in sections 5.6 and 5.6a (`python tools/test/navlink_vectors.py`), CRC check value, COBS known answers (all in `navlink_test.py`).
 2. **Engine on the PC** (`tools/test`): synthetic tracks walked along a route with GPS noise: leg advance, cutting corners, U-turns,
    off-route and recovery, loop and reverse, start at the nearest leg, polar and antimeridian routes; bearing, distance and cross-track
    against an independent geodesic implementation, as the UTM and sun code are checked today.
 3. **Protocol fuzzing:** random frames and valid frames with flipped bytes against the real parser (host build): no crash, no state
    change on a bad frame, bounded memory.
 4. **Store:** power-cut simulation at every write of an upload and a commit: after each, the old data or the complete new data.
+   Since 0.11 `store_test.cpp` runs the real `FlashStore` on a fake flash with the core's page cache and cuts the power at every
+   erase and every programmed byte of a "mark here" save (about 8200 points per round, on a 0.10 image and on a 0.11 one): every
+   reboot finds exactly the old or exactly the new state, and a mark reported as made always survives. The same test loads 0.10
+   images (made by the 0.10.0 code, kept verbatim in `tools/test/v010`) in 0.11 and 0.11 images in the 0.10.0 parser.
 5. **End to end:** simulator speaking the device side, then the real board over USB and BLE with the reference tool; MTU 23
    forced to prove fragmentation.
 
@@ -527,6 +657,7 @@ with BLE and USB as interchangeable transports, and a simulator that speaks the 
 | 0.8 (implemented) | Go to from the device: last mark shortcut and a waypoint picker |
 | 0.9 (implemented) | Delete a waypoint from the picker (options menu with confirmation) |
 | 0.10 (implemented) | WPL and RTE sentences accepted on USB: waypoints and routes from chart software |
+| 0.11 (implemented) | NavLink v1.1: waypoint time and symbol table, never reused mark ids, store digest; CLI export / import / sync-check |
 | 1.0 | ESP32 port on the same protocol and engine (see `docs/ESP32-PORT.md`) |
 
 ## 11. Decisions to confirm

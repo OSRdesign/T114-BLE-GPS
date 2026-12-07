@@ -15,8 +15,9 @@ public:
     virtual bool nextPoint() = 0;     // routes only
     virtual bool previousPoint() = 0;
     virtual bool reverseRoute() = 0;
-    // Mark here: a waypoint at the current position. name receives "Mark n" on success.
-    enum MarkResult { MARK_OK, MARK_NO_FIX, MARK_FULL };
+    // Mark here: a waypoint at the current position, saved before it is reported. name receives "Mark n" on success.
+    // MARK_SAVE_FAILED: the flash write failed, the mark was undone.
+    enum MarkResult { MARK_OK, MARK_NO_FIX, MARK_FULL, MARK_SAVE_FAILED };
     virtual MarkResult markHere(char *name, size_t cap) = 0;
     // Track log
     virtual uint32_t trackCount() const = 0;
