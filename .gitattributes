@@ -1,0 +1,2 @@
+# compared byte for byte with git show v0.10.0 (run_nav_tests.py): no line ending conversion
+tools/test/v010/* -text
