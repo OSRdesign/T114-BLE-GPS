@@ -1,11 +1,26 @@
 # T114 BLE GPS: handheld + NMEA / LNS beacon
 
-Firmware for the Heltec Mesh Node T114 (nRF52840, L76K GPS, ST7789 135x240 TFT).
+GPS handheld firmware for the Heltec Mesh Node T114 (nRF52840, L76K GPS, ST7789 135x240 TFT). It works on its own
+with one button, or with chart software and apps over USB and Bluetooth LE.
 
-- **Handheld:** position (six coordinate formats), speed/heading compass, GNSS status, time and sun, trip computer, links/system, Bluetooth, settings.
+- **Handheld:** position (six coordinate formats), speed/heading compass, GNSS status, time and sun, trip computer.
+- **Navigation:** waypoints and routes with arrow, distance, bearing and ETA; mark your position and go back to it.
+- **Track log:** records while you move, exported as GPX.
 - **Beacon:** every valid NMEA sentence from the GPS (RMC, GGA, GSA, GSV, VTG; checksum verified) is
-  sent unchanged over **USB serial** and **BLE Nordic UART** (device name `T114-GPS`).
-- Output only: anything a host sends is discarded. No reset on DTR, no baud-rate dependence (USB CDC).
+  sent unchanged over **USB serial** and **BLE Nordic UART** (device name `T114-GPS`). Bluetooth clients can also use
+  the standard **Location and Navigation Service**.
+- **Chart software:** send waypoints and routes to the device as NMEA `WPL` / `RTE` over USB ("Send to GPS" in
+  OpenCPN), or use the [NavLink protocol](docs/NAVLINK.md) over USB or Bluetooth.
+
+## Install
+No build tools needed:
+
+1. Download the `.uf2` file from the [latest release](https://github.com/OSRdesign/T114-BLE-GPS/releases/latest).
+2. Connect the T114 by USB and double-tap **RST**: a drive named `HT-n5262` appears.
+3. Copy the `.uf2` file onto that drive. The board restarts with the new firmware.
+
+This replaces the firmware already on the board. When updating from an earlier version of this firmware, settings,
+waypoints, routes, the track log and Bluetooth pairing are kept. To build it yourself, see [Build and flash](#build-and-flash).
 
 ## Screens
 Rendered from the real UI code (`tools/render`, no mock-up), with invented GPS data.
